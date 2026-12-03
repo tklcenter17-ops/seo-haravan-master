@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
+import unicodedata
 import urllib.parse
 from datetime import datetime, timezone, timedelta
 from typing import Any
@@ -13,7 +15,7 @@ import httpx
 
 from config import load_config
 from db import get_db_connection
-from parser import fetch_yahoo_auction_info, verify_yahoo_lighter_lot
+from parser import extract_actual_lighter_count, fetch_yahoo_auction_info, verify_yahoo_lighter_lot
 from repository import save_lot_audit_log
 
 logger = logging.getLogger(__name__)
@@ -124,6 +126,9 @@ LOT_SEARCH_QUERIES = [
     "ガラクタ ライター まとめて",
     "当時物 ライター セット",
     "喫煙具 大量 放出",
+    # Lô rất nhiều món nhưng chưa ai bid
+    "ライター 多数",
+    "ZIPPO 大量",
 ]
 
 
@@ -160,6 +165,84 @@ def is_lot_title(title: str) -> bool:
     # 7. Bắt buộc phải có từ khóa lô (まとめ, セット, 大量, 10点, v.v.)
     return bool(_LOT_KEYWORDS_RE.search(title_clean))
 
+
+
+
+# ---------------------------------------------------------------------------
+# Lô NHIỀU MÓN chưa ai bid: vẫn báo về Telegram (người dùng chủ yếu bid lô)
+# ---------------------------------------------------------------------------
+DEFAULT_ZERO_BID_MIN_ITEMS = 10  # lô chưa ai bid phải có từ ngần này món trở lên mới báo (0 = tắt)
+
+# Hàng tiêu dùng / bật lửa dùng một lần bán sỉ: không phải lô bật lửa sưu tầm
+_ZERO_BID_NOISE_RE = re.compile(
+    r"(使い捨て|使い切り|使いきり|ディスポ|点火棒|チャッカマン|ライテック|(?<![A-Za-z])BIC(?![a-z])|ビック|"
+    r"大缶|小缶|\d+\s*ml|ミリリットル|ガスフューエル|フューエル|ボンベ|ガス缶|フリント|発火石|着火石|替え?芯|インサイドユニット|"
+    r"ウィック|ガス注入|オイル缶|純正オイル|ジッポーオイル|ライター専用|ライター用)",
+    re.IGNORECASE,
+)
+# Người bán ghi "nhiều" mà không ghi số món
+_ZERO_BID_MANY_RE = re.compile(r"(?:大量(?!出品)|多数(?!出品)|山盛|数十|数百)")
+
+
+def zero_bid_min_items() -> int:
+    """Số món tối thiểu của lô chưa ai bid (env LAMQUET_ZERO_BID_MIN_ITEMS, mặc định 10, 0 = tắt)."""
+    raw = os.getenv("LAMQUET_ZERO_BID_MIN_ITEMS", "").strip()
+    if not raw:
+        return DEFAULT_ZERO_BID_MIN_ITEMS
+    try:
+        n = int(float(raw))
+    except ValueError:
+        return DEFAULT_ZERO_BID_MIN_ITEMS
+    return max(0, min(n, 1000))
+
+
+def _title_says_many(text: str) -> bool:
+    if _ZERO_BID_MANY_RE.search(text):
+        return True
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(?:kg|キロ)", text, re.IGNORECASE):
+        if float(m.group(1)) >= 2:
+            return True
+    for m in re.finditer(r"(\d+)\s*山", text):
+        if int(m.group(1)) >= 5:
+            return True
+    return False
+
+
+def zero_bid_bulk_quantity_ok(title: str, count: int | None = None) -> bool:
+    """Lô chưa ai bid có đủ NHIỀU MÓN để báo không?
+
+    - Loại bật lửa dùng một lần, dầu / gas / đá lửa và các hàng tiêu dùng.
+    - Có số món (từ tiêu đề): phải >= zero_bid_min_items().
+    - Không có số món: tiêu đề phải ghi rõ nhiều (大量, 多数, từ 2 kg, từ 5 山...).
+    """
+    min_items = zero_bid_min_items()
+    if min_items <= 0:
+        return False
+    text = unicodedata.normalize("NFKC", title or "")
+    if not text.strip() or _ZERO_BID_NOISE_RE.search(text):
+        return False
+    if count is None:
+        count, _, _ = extract_actual_lighter_count(text, "")
+    if count is not None:
+        return count >= min_items
+    return _title_says_many(text)
+
+
+def lot_alert_header(lot_icon: str, lot_tag: str, zero_bid: bool = False) -> str:
+    """Dòng tiêu đề tin báo lô mới trên Telegram."""
+    if zero_bid:
+        return f"{lot_icon} <b>[YAHOO RADAR] {lot_tag} LÔ NHIỀU MÓN, CHƯA AI BID</b>"
+    return f"{lot_icon} <b>[YAHOO RADAR] {lot_tag} PHÁT HIỆN LÔ MỚI</b>"
+
+
+def zero_bid_note(lot: dict[str, Any]) -> str:
+    """Dòng chú thích số món cho lô chưa ai bid (rỗng với lô đã có bid)."""
+    if not lot.get("zero_bid_bulk"):
+        return ""
+    cnt = lot.get("lighter_count")
+    if cnt:
+        return f"🧺 Khoảng <b>{cnt} món</b> trong lô, chưa ai bid\n"
+    return "🧺 Người bán ghi <b>nhiều món</b> (chưa rõ số lượng), chưa ai bid\n"
 
 
 def is_ending_today(endtime_val: str | int, now_utc: datetime | None = None) -> tuple[bool, str, int]:
@@ -691,8 +774,9 @@ async def scan_today_lighter_lots(queries: list[str] | None = None, mode: str = 
             if not _LIGHTER_INDICATOR_RE.search(title):
                 continue
 
-            # Bắt buộc có lượt Bid (> 0)
-            if bids <= 0:
+            # Phải có lượt Bid (> 0); riêng lô NHIỀU MÓN chưa ai bid vẫn được giữ lại
+            zero_bid = bids <= 0
+            if zero_bid and not zero_bid_bulk_quantity_ok(title):
                 continue
 
             # Bắt buộc kết thúc trong ngày hôm nay
@@ -711,6 +795,7 @@ async def scan_today_lighter_lots(queries: list[str] | None = None, mode: str = 
 
             it["remain_text"] = remain_str
             it["remain_mins"] = remain_mins
+            it["zero_bid_bulk"] = zero_bid
             all_matched[aid] = it
 
     # 2. Bước xác minh LOT trực tiếp từ dữ liệu tìm kiếm (tốc độ siêu tốc ~8s, không spam 50 request gây lỗi 500 từ Yahoo)
@@ -781,6 +866,10 @@ async def scan_today_lighter_lots(queries: list[str] | None = None, mode: str = 
                 match_re = mode_cfg.get("match_re")
                 if match_re and not match_re.search(title):
                     continue
+
+            # Lô chưa ai bid: sau khi xác minh vẫn phải đủ số món
+            if it.get("zero_bid_bulk") and not zero_bid_bulk_quantity_ok(title, verify.get("lighter_count")):
+                continue
 
             lot_code, lot_tag, lot_icon = classify_lighter_lot_type(title)
             it["lot_type_code"] = lot_code
@@ -958,7 +1047,8 @@ def curate_top_radar_lots(lots: list[dict[str, Any]], max_items: int = 5) -> lis
     # 1. Lọc các lô có bids >= 1
     active_lots = [lot for lot in lots if int(lot.get("bids", 0)) >= 1]
     if not active_lots:
-        active_lots = lots
+        # Lô nhiều món chưa ai bid chỉ để báo riêng, không đưa vào điểm tin / báo thức tự động
+        active_lots = [lot for lot in lots if not lot.get("zero_bid_bulk")]
 
     # 2. Chấm điểm độ ưu tiên (Priority Score):
     def _score_lot(it: dict[str, Any]) -> float:

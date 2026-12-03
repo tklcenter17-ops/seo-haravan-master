@@ -4219,3 +4219,145 @@ def test_t122_prune_keeps_sent_messages_and_existing_retention(tmp_path):
         assert conn.execute("SELECT COUNT(*) FROM sent_messages").fetchone()[0] == 1
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# T123 - T126: Lô NHIỀU MÓN chưa ai bid vẫn báo về Telegram
+# ---------------------------------------------------------------------------
+
+EXAMPLE_ZERO_BID_TITLE = "△ ライター 大量 セット ヴィンテージ マルボロ パーラメント プリンス GB-2001 アニメ モチーフ 喫煙具 中古 現状品 まとめ商品 卸"
+
+
+def test_t123_zero_bid_bulk_quantity_rules(monkeypatch):
+    """T123: Lô chưa ai bid chỉ báo khi đủ nhiều món; loại hàng dùng một lần, dầu, gas, đá lửa, lô ít món."""
+    import radar_service as rs
+
+    monkeypatch.delenv("LAMQUET_ZERO_BID_MIN_ITEMS", raising=False)
+    assert rs.zero_bid_min_items() == 10
+    assert rs.is_lot_title(EXAMPLE_ZERO_BID_TITLE)
+    assert "ライター 多数" in rs.LOT_SEARCH_QUERIES and "ZIPPO 大量" in rs.LOT_SEARCH_QUERIES
+
+    ok = rs.zero_bid_bulk_quantity_ok
+    # Báo: lô mẫu của khách (大量, không ghi số), có số từ 10 món, cân nặng, số "山"
+    assert ok(EXAMPLE_ZERO_BID_TITLE)
+    assert ok("ZIPPO ジッポー 20個セット まとめ売り ヴィンテージ")
+    assert ok("ライター まとめ売り 10点 ZIPPO")
+    assert ok("ガスライター/ターボライター 約64kg&オイルライター 約1kg 計約65kg まとめ売り")
+    assert ok("着火未確認 オイルライターまとめ売り 10山 ルパン三世")
+    assert ok("Yves Saint Laurent ガスライター５山 まとめ売り")  # chữ số toàn chiều rộng
+    assert ok("ガスライター まとめ 多数 中古 現状品")
+    # Không báo: ít món, không ghi nhiều, chỉ ghi "まとめ"
+    assert not ok("ライター まとめ売り 9点 ZIPPO")
+    assert not ok("ZIPPO ジッポー まとめて 2個 ライター")
+    assert not ok("ライター まとめ売り ジャンク")
+    assert not ok("ガスライター まとめて 4山")
+    assert not ok("1kg まとめ ライター")
+    assert not ok("")
+    # Không báo: "大量出品中" (người bán có nhiều hàng khác, không phải lô)
+    assert not ok("大量出品中!!【希少】未使用 2002年製 Zippo 限定 プレート ジッポー 喫煙具")
+    # Không báo: bật lửa dùng một lần bán sỉ, dầu, gas, đá lửa
+    assert not ok("使い切りライター 使い捨てライター ターボライター ライテック MX-DT-04/6218ｘ１００本セット/卸")
+    assert not ok("BICレギュラーライターJ26×50本(1箱)セット フリント式使い捨てライター")
+    assert not ok("同梱可能 ジッポー 純正オイル 大缶 355mlｘ２４本セット/卸")
+    assert not ok("★ZIPPOで使用中★フリント★75個セット★オイル★ガス★ライター発火石")
+    assert not ok("訳あり オイルライター 発火石 大量100個 専用ボトル付き")
+    assert not ok("イムコ ガスフューエル ガスボンベ 12本セット ガスライター充填用")
+    # Số món truyền sẵn (đã xác minh) được ưu tiên dùng
+    assert ok("ライター まとめ", 12)
+    assert not ok("ライター 大量 まとめ", 5)
+
+    # Chỉnh ngưỡng / tắt bằng biến môi trường
+    monkeypatch.setenv("LAMQUET_ZERO_BID_MIN_ITEMS", "20")
+    assert rs.zero_bid_min_items() == 20
+    assert not ok("ZIPPO 15個まとめ売り ライター") and ok("ZIPPO 20個まとめ売り ライター")
+    monkeypatch.setenv("LAMQUET_ZERO_BID_MIN_ITEMS", "0")
+    assert not ok(EXAMPLE_ZERO_BID_TITLE)
+    monkeypatch.setenv("LAMQUET_ZERO_BID_MIN_ITEMS", "abc")
+    assert rs.zero_bid_min_items() == 10
+    monkeypatch.setenv("LAMQUET_ZERO_BID_MIN_ITEMS", "99999")
+    assert rs.zero_bid_min_items() == 1000
+
+
+def _zero_bid_scan(monkeypatch, items, queries=("ライター 大量",)):
+    """Chạy scan_today_lighter_lots với dữ liệu Yahoo giả, không chạm mạng hay DB."""
+    import asyncio
+    import radar_service as rs
+
+    async def fake_search(q, limit=100, category_id="", **kw):
+        return list(items) if q else []
+
+    async def fake_sweep(*a, **k):
+        return []
+
+    monkeypatch.setattr(rs, "fetch_yahoo_search_full_blocks", fake_search)
+    monkeypatch.setattr(rs, "fetch_category_bid_sweep", fake_sweep)
+    monkeypatch.setattr(rs, "is_ending_today", lambda *a, **k: (True, "còn 2h00m", 120))
+
+    def no_db(*a, **k):
+        raise RuntimeError("không dùng DB trong test")
+
+    monkeypatch.setattr(rs, "get_db_connection", no_db)
+    return asyncio.run(rs.scan_today_lighter_lots(queries=list(queries)))
+
+
+def _fake_item(aid, title, bids, price=1000):
+    return {
+        "auction_id": aid, "title": title, "price_jpy": price, "bids": bids,
+        "end_time": "2099-01-01T22:37:52+09:00", "url": f"https://auctions.yahoo.co.jp/jp/auction/{aid}",
+        "image_url": "", "shipping_fee_jpy": None,
+    }
+
+
+def test_t124_scan_keeps_zero_bid_bulk_and_bidded_lots(monkeypatch):
+    """T124: Quét giữ lô 0 bid nhiều món (kèm cờ), lô đã có bid như cũ; loại lô 0 bid ít món / hàng dùng một lần."""
+    monkeypatch.delenv("LAMQUET_ZERO_BID_MIN_ITEMS", raising=False)
+    items = [
+        _fake_item("j1254448182", EXAMPLE_ZERO_BID_TITLE, 0, 1100),
+        _fake_item("a_bid_lot", "ZIPPO ジッポー まとめて 3個 ライター", 2, 5000),
+        _fake_item("a_zero_small", "ZIPPO ジッポー まとめて 3個 ライター", 0, 5000),
+        _fake_item("a_zero_dispo", "使い切りライター 使い捨てライター ライテック MX-DT-04ｘ１００本セット/卸", 0, 9300),
+        _fake_item("a_zero_single", "ZIPPO ジッポー オイルライター 1996 美品", 0, 3000),
+        _fake_item("a_zero_30", "ジッポー アーマー型 オイルライター 他 ZIPPO 大量まとめ 計30点", 0, 80000),
+    ]
+    got = {l["auction_id"]: l for l in _zero_bid_scan(monkeypatch, items)}
+    assert set(got) == {"j1254448182", "a_bid_lot", "a_zero_30"}
+    assert got["j1254448182"]["zero_bid_bulk"] is True and got["j1254448182"]["bids"] == 0
+    assert got["a_zero_30"]["zero_bid_bulk"] is True and got["a_zero_30"]["lighter_count"] == 30
+    assert got["a_bid_lot"]["zero_bid_bulk"] is False  # lô có bid giữ nguyên hành vi cũ
+
+    # Tắt tính năng: lô 0 bid biến mất, lô có bid vẫn còn
+    monkeypatch.setenv("LAMQUET_ZERO_BID_MIN_ITEMS", "0")
+    got = {l["auction_id"] for l in _zero_bid_scan(monkeypatch, items)}
+    assert got == {"a_bid_lot"}
+
+
+def test_t125_curated_digest_and_alarms_skip_zero_bid():
+    """T125: Điểm tin và báo thức tự động vẫn chỉ chọn lô đã có bid (lô 0 bid chỉ báo riêng)."""
+    from radar_service import curate_top_radar_lots
+
+    zero = {"auction_id": "z1", "bids": 0, "zero_bid_bulk": True, "remain_mins": 100}
+    bidded = {"auction_id": "b1", "bids": 3, "zero_bid_bulk": False, "remain_mins": 100}
+    assert curate_top_radar_lots([zero]) == []
+    assert [l["auction_id"] for l in curate_top_radar_lots([zero, bidded])] == ["b1"]
+    assert curate_top_radar_lots([]) == []
+
+
+def test_t126_zero_bid_alert_text_and_bot_wiring():
+    """T126: Tin báo lô 0 bid ghi rõ 'nhiều món, chưa ai bid'; tin lô có bid giữ nguyên chữ cũ; bot dùng đúng hàm."""
+    import inspect
+    import bot
+    from radar_service import lot_alert_header, zero_bid_note
+
+    assert "PHÁT HIỆN LÔ MỚI" in lot_alert_header("📦", "[LOT THẬP CẨM]")
+    assert "PHÁT HIỆN LÔ MỚI" in lot_alert_header("📦", "[LOT THẬP CẨM]", False)
+    zh = lot_alert_header("📦", "[LOT THẬP CẨM]", True)
+    assert "LÔ NHIỀU MÓN, CHƯA AI BID" in zh and "[LOT THẬP CẨM]" in zh and "PHÁT HIỆN" not in zh
+    assert zero_bid_note({"zero_bid_bulk": False, "lighter_count": 5}) == ""
+    assert zero_bid_note({}) == ""
+    assert "30 món" in zero_bid_note({"zero_bid_bulk": True, "lighter_count": 30})
+    assert "chưa rõ số lượng" in zero_bid_note({"zero_bid_bulk": True, "lighter_count": None})
+    assert zero_bid_note({"zero_bid_bulk": True}).endswith("\n")
+    src = inspect.getsource(bot.post_init)
+    assert "lot_alert_header(lot_icon, lot_tag, bool(lot.get('zero_bid_bulk')))" in src
+    assert "zero_bid_note(lot)" in src
+    assert "PHÁT HIỆN LÔ MỚI" not in src  # chữ này chỉ còn nằm trong lot_alert_header

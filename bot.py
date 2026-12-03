@@ -296,7 +296,7 @@ async def post_init(application: Application) -> None:
     async def _radar_worker_loop():
         await asyncio.sleep(60)  # Đợi bot ổn định 1 phút sau khi khởi động
         from datetime import datetime, timezone, timedelta
-        from radar_service import scan_today_lighter_lots, curate_top_radar_lots, format_curated_top_radar_message
+        from radar_service import scan_today_lighter_lots, curate_top_radar_lots, format_curated_top_radar_message, lot_alert_header, zero_bid_note
         from repository import (
             get_radar_setting,
             set_radar_setting,
@@ -357,11 +357,12 @@ async def post_init(application: Application) -> None:
                                             logger.debug(f"AI Vision soi lô {aid} bỏ qua do: {ai_err}")
 
                                     alert_text = (
-                                        f"{lot_icon} <b>[YAHOO RADAR] {lot_tag} PHÁT HIỆN LÔ MỚI</b>\n"
+                                        f"{lot_alert_header(lot_icon, lot_tag, bool(lot.get('zero_bid_bulk')))}\n"
                                         f"━━━━━━━━━━━━━━━━━━━━━\n"
                                         f"📦 <b>{title[:100]}</b>\n"
                                         f"💰 Giá sàn: <b>{price:,} yên</b> (~{price_vnd:,} đ) | 🔨 Bids: <b>{bids}</b>\n"
                                         f"⏳ Thời gian: <b>{remain_str}</b>\n"
+                                        f"{zero_bid_note(lot)}"
                                         f"{ai_note}"
                                         f"👉 <a href='{buyee_url}'>🛒 Mở Buyee Đấu Giá</a> | <a href='{y_url}'>Mở Yahoo Auctions</a>\n"
                                         f"🔗 <code>{y_url}</code>\n"
