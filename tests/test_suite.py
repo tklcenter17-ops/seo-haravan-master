@@ -4361,3 +4361,61 @@ def test_t126_zero_bid_alert_text_and_bot_wiring():
     assert "lot_alert_header(lot_icon, lot_tag, bool(lot.get('zero_bid_bulk')))" in src
     assert "zero_bid_note(lot)" in src
     assert "PHÁT HIỆN LÔ MỚI" not in src  # chữ này chỉ còn nằm trong lot_alert_header
+
+
+# ---------------------------------------------------------------------------
+# T127 - T128: Lô chưa ai bid mà giá trên 4 triệu đồng thì không gửi
+# ---------------------------------------------------------------------------
+
+
+def test_t127_zero_bid_price_cap(monkeypatch):
+    """T127: Lô chưa ai bid chỉ bị chặn khi giá (quy đồng theo tỷ giá) VƯỢT trần; lô có bid không bị chặn."""
+    import radar_service as rs
+
+    monkeypatch.delenv("LAMQUET_ZERO_BID_MAX_VND", raising=False)
+    assert rs.zero_bid_max_vnd() == 4_000_000
+    too_high = rs.zero_bid_price_too_high
+
+    zero = lambda yen: {"zero_bid_bulk": True, "bids": 0, "price_jpy": yen}
+    # Lô mẫu của khách (1.100 yên ~ 181.500 đ) vẫn được gửi
+    assert not too_high(zero(1100), 165)
+    # Đúng ngưỡng: 4.000.000 / 200 = 20.000 yên -> bằng trần thì gửi, hơn một yên thì bỏ
+    assert not too_high(zero(20000), 200)
+    assert too_high(zero(20001), 200)
+    # Tỷ giá mặc định 165: 24.242 yên = 3.999.930 đ gửi; 24.243 = 4.000.095 đ bỏ
+    assert not too_high(zero(24242), 165)
+    assert too_high(zero(24243), 165)
+    # Tỷ giá lấy theo cấu hình của bot (không cố định 165)
+    assert too_high(zero(24000), 170) and not too_high(zero(24000), 160)
+    # Tỷ giá lỗi (0, None) -> dùng 165
+    assert too_high(zero(24243), 0) and too_high(zero(24243), None)
+    # Lô đã có bid không bị chặn theo giá, dù rất đắt
+    assert not too_high({"zero_bid_bulk": False, "bids": 3, "price_jpy": 900000}, 165)
+    assert not too_high({"price_jpy": 900000}, 165)
+    # Dữ liệu giá hỏng không làm lỗi và không chặn
+    assert not too_high({"zero_bid_bulk": True, "price_jpy": None}, 165)
+    assert not too_high({"zero_bid_bulk": True, "price_jpy": "abc"}, 165)
+    assert not too_high({"zero_bid_bulk": True}, 165)
+
+    # Đổi / tắt trần bằng biến môi trường
+    monkeypatch.setenv("LAMQUET_ZERO_BID_MAX_VND", "1000000")
+    assert too_high(zero(6061), 165) and not too_high(zero(6060), 165)
+    monkeypatch.setenv("LAMQUET_ZERO_BID_MAX_VND", "0")
+    assert not too_high(zero(900000), 165)
+    monkeypatch.setenv("LAMQUET_ZERO_BID_MAX_VND", "abc")
+    assert rs.zero_bid_max_vnd() == 4_000_000
+    monkeypatch.setenv("LAMQUET_ZERO_BID_MAX_VND", "-5")
+    assert rs.zero_bid_max_vnd() == 0
+
+
+def test_t128_bot_skips_expensive_zero_bid_before_download():
+    """T128: bot gọi kiểm giá ngay đầu mỗi lô mới (trước khi tải ảnh / gọi AI / đánh dấu đã thấy)."""
+    import inspect
+    import bot
+
+    src = inspect.getsource(bot.post_init)
+    assert "zero_bid_price_too_high(lot, rate)" in src
+    i_cap = src.index("zero_bid_price_too_high(lot, rate)")
+    assert i_cap < src.index("download_image_bytes(photo)")
+    assert i_cap < src.index("mark_lot_seen(")
+    assert i_cap > src.index("is_lot_seen_any(c, aid)")

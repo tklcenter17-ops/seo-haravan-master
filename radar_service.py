@@ -228,6 +228,40 @@ def zero_bid_bulk_quantity_ok(title: str, count: int | None = None) -> bool:
     return _title_says_many(text)
 
 
+DEFAULT_ZERO_BID_MAX_VND = 4_000_000
+
+
+def zero_bid_max_vnd() -> int:
+    """Giá tối đa (đồng) của lô chưa ai bid còn được báo (env LAMQUET_ZERO_BID_MAX_VND, mặc định 4.000.000, 0 = không giới hạn)."""
+    raw = os.getenv("LAMQUET_ZERO_BID_MAX_VND", "").strip()
+    if not raw:
+        return DEFAULT_ZERO_BID_MAX_VND
+    try:
+        n = int(float(raw))
+    except ValueError:
+        return DEFAULT_ZERO_BID_MAX_VND
+    return max(0, n)
+
+
+def zero_bid_price_too_high(lot: dict[str, Any], rate: int = 165) -> bool:
+    """Lô chưa ai bid mà giá (quy ra đồng theo tỷ giá của bot) vượt trần thì không gửi.
+
+    Chỉ áp cho lô chưa ai bid (cờ zero_bid_bulk); lô đã có bid không bị chặn theo giá.
+    Đúng bằng trần thì vẫn gửi, chỉ "trên" trần mới bỏ.
+    """
+    if not lot.get("zero_bid_bulk"):
+        return False
+    cap = zero_bid_max_vnd()
+    if cap <= 0:
+        return False
+    effective_rate = rate if rate and rate > 0 else 165
+    try:
+        price = int(lot.get("price_jpy") or 0)
+    except (TypeError, ValueError):
+        return False
+    return round(price * effective_rate) > cap
+
+
 def lot_alert_header(lot_icon: str, lot_tag: str, zero_bid: bool = False) -> str:
     """Dòng tiêu đề tin báo lô mới trên Telegram."""
     if zero_bid:

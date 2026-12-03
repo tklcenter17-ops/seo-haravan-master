@@ -296,7 +296,7 @@ async def post_init(application: Application) -> None:
     async def _radar_worker_loop():
         await asyncio.sleep(60)  # Đợi bot ổn định 1 phút sau khi khởi động
         from datetime import datetime, timezone, timedelta
-        from radar_service import scan_today_lighter_lots, curate_top_radar_lots, format_curated_top_radar_message, lot_alert_header, zero_bid_note
+        from radar_service import scan_today_lighter_lots, curate_top_radar_lots, format_curated_top_radar_message, lot_alert_header, zero_bid_note, zero_bid_price_too_high
         from repository import (
             get_radar_setting,
             set_radar_setting,
@@ -329,6 +329,9 @@ async def post_init(application: Application) -> None:
                                 aid = lot.get("auction_id")
                                 # Lô đã gửi vào bot rồi (bất kể ngày nào) thì không gửi lại
                                 if aid and not is_lot_seen_any(c, aid):
+                                    # Lô chưa ai bid mà giá trên trần (mặc định 4 triệu đồng) thì khỏi gửi; chưa đánh dấu đã thấy nên nếu có bid sau này vẫn được báo
+                                    if zero_bid_price_too_high(lot, rate):
+                                        continue
                                     price = lot.get("price_jpy", 0)
                                     price_vnd = round(price * rate)
                                     title = lot.get("title", "Lô bật lửa")
