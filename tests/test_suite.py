@@ -2795,13 +2795,13 @@ def test_t103_yahoo_search_auccat_category_restriction():
         # 1. Tìm theo từ khóa -> Phải có auccat=26138
         asyncio.run(fetch_yahoo_search_full_blocks("デュポン まとめ", limit=50))
         assert len(captured_urls) == 1
-        assert "auccat=26138" in captured_urls[0]
-        assert "p=%E3%83%87%E3%83%A5%E3%83%9D%E3%83%B3+%E3%81%BE%E3%81%A8%E3%82%81" in captured_urls[0]
+        assert "/26138?" in captured_urls[0]  # URL chuẩn của Yahoo: danh mục 26138 nằm trong đường dẫn
+        assert "/search/search/%E3%83%87%E3%83%A5%E3%83%9D%E3%83%B3%20%E3%81%BE%E3%81%A8%E3%82%81/26138" in captured_urls[0]
 
         # 2. Quét danh mục tàn phiên không từ khóa -> Phải trỏ vào /category/list/26138/
         asyncio.run(fetch_yahoo_search_full_blocks(query="", limit=50))
         assert len(captured_urls) == 2
-        assert "category/list/26138/" in captured_urls[1]
+        assert "category/list/26138?" in captured_urls[1]
 
 
 def test_t104_radar_message_clickable_link_not_in_code_block():
@@ -4419,3 +4419,251 @@ def test_t128_bot_skips_expensive_zero_bid_before_download():
     assert i_cap < src.index("download_image_bytes(photo)")
     assert i_cap < src.index("mark_lot_seen(")
     assert i_cap > src.index("is_lot_seen_any(c, aid)")
+
+
+# ---------------------------------------------------------------------------
+# T129 - T131: Yahoo trả 500 theo IP -> URL chuẩn (không chuyển hướng), tạm nghỉ khi bị chặn, giãn nhịp
+# ---------------------------------------------------------------------------
+
+
+def test_t129_build_yahoo_search_url_canonical():
+    """T129: URL dựng thẳng đúng dạng Yahoo tự chuyển hướng tới (đo thật 08/12/2026), luôn khoá danh mục."""
+    from radar_service import build_yahoo_search_url as b
+
+    assert b("ライター 大量", "26138", 1, 100, "end", "a") == (
+        "https://auctions.yahoo.co.jp/search/search/%E3%83%A9%E3%82%A4%E3%82%BF%E3%83%BC%20%E5%A4%A7%E9%87%8F/26138?exflg=1&n=100&s1=end&o1=a")
+    assert b("ライター 大量", "26138", 101, 100, "end", "a").endswith("/26138?exflg=1&b=101&n=100&s1=end&o1=a")
+    assert b("", "26138", 1, 100, "end", "a") == "https://auctions.yahoo.co.jp/category/list/26138?b=1&n=100&s1=end&o1=a"
+    assert b("", "26138", 1701, 100, "bids", "a") == "https://auctions.yahoo.co.jp/category/list/26138?b=1701&n=100&s1=bids&o1=a"
+    # Ký tự đặc biệt trong từ khoá được mã hoá, không làm vỡ đường dẫn
+    u = b("A/B ?&#", "26138", 1, 50, "end", "a")
+    assert "/search/search/A%2FB%20%3F%26%23/26138?" in u and u.count("?") == 1
+
+
+def _reset_yahoo_state():
+    import radar_service as rs
+    rs._YAHOO_FAIL_STREAK = 0
+    rs._YAHOO_PAUSE_UNTIL = 0.0
+
+
+def test_t130_yahoo_pause_after_consecutive_5xx():
+    """T130: 4 lần 5xx liên tiếp ở từ khoá / trang đầu -> nghỉ, request sau không gọi mạng; 200 xoá chuỗi lỗi;
+    trang sâu của lượt quét bid trả 500 (hết dữ liệu) không bị tính."""
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+    import radar_service as rs
+
+    calls = []
+    codes = []
+
+    async def mock_get(url, *a, **k):
+        calls.append(url)
+        r = AsyncMock()
+        r.status_code = codes.pop(0) if codes else 200
+        r.text = "<html></html>"
+        return r
+
+    _reset_yahoo_state()
+    try:
+        with patch("httpx.AsyncClient.get", side_effect=mock_get):
+            # Trang sâu 500 nhiều lần: không tính, không nghỉ
+            codes[:] = [500] * 8
+            for off in range(1701, 1701 + 800, 100):
+                asyncio.run(rs.fetch_yahoo_search_full_blocks(query="", limit=100, offset=off, sort_key="bids"))
+            assert len(calls) == 8 and not rs.yahoo_paused()
+
+            # 3 lần 500 rồi 1 lần 200: chuỗi bị xoá, chưa nghỉ
+            calls.clear()
+            codes[:] = [500, 500, 500, 200, 500, 500, 500]
+            for _ in range(7):
+                asyncio.run(rs.fetch_yahoo_search_full_blocks("ライター 多数", limit=100))
+            assert len(calls) == 7 and not rs.yahoo_paused()
+
+            # Thêm 1 lần 500 nữa (đủ 4 liên tiếp) -> nghỉ
+            codes[:] = [500]
+            asyncio.run(rs.fetch_yahoo_search_full_blocks("ライター 多数", limit=100))
+            assert rs.yahoo_paused() and len(calls) == 8
+
+            # Đang nghỉ: không gọi mạng, trả rỗng
+            assert asyncio.run(rs.fetch_yahoo_search_full_blocks("ZIPPO 大量", limit=100)) == []
+            assert len(calls) == 8
+
+            # Hết thời gian nghỉ: gọi lại bình thường
+            rs._YAHOO_PAUSE_UNTIL = 0.0
+            asyncio.run(rs.fetch_yahoo_search_full_blocks("ZIPPO 大量", limit=100))
+            assert len(calls) == 9 and not rs.yahoo_paused()
+    finally:
+        _reset_yahoo_state()
+
+
+def test_t131_scan_keyword_requests_are_paced():
+    """T131: quét từ khoá giãn nhịp 0,25 giây sau mỗi request (trong ô semaphore) và vẫn trả đúng kết quả."""
+    import asyncio
+    import radar_service as rs
+
+    sleeps = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(s, *a, **k):
+        sleeps.append(s)
+        await real_sleep(0)
+
+    async def fake_search(*a, **k):
+        return []
+
+    async def fake_sweep(*a, **k):
+        return []
+
+    import unittest.mock as m
+    with m.patch.object(rs, "fetch_yahoo_search_full_blocks", fake_search), \
+         m.patch.object(rs, "fetch_category_bid_sweep", fake_sweep), \
+         m.patch("asyncio.sleep", fake_sleep):
+        got = asyncio.run(rs.scan_today_lighter_lots(queries=["a", "b", "c"]))
+    assert got == []
+    assert sleeps.count(0.25) == 4  # 3 từ khoá + 1 trang danh mục gốc
+
+
+# ---------------------------------------------------------------------------
+# T132 - T136: Báo lỗi (bug) về Telegram: che bí mật, chống spam, mốc Yahoo, nối dây vào bot
+# ---------------------------------------------------------------------------
+
+
+def test_t132_bug_alert_masks_secrets_and_escapes_html():
+    """T132: Tin báo lỗi che token / key Gemini / key=value nhạy cảm, escape HTML, cắt chi tiết quá dài."""
+    from datetime import datetime, timezone
+    from bug_alert import format_bug_text, mask_secrets
+
+    tok = "bot" + "8968945429" + ":" + "AAEoyvKi_abcDEF-123"
+    key = "AIza" + "SyD_fake-KEY.123"
+    raw = f"GET https://api.telegram.org/{tok}/getMe?api_key=xyz&token=abc {key} password=hunter2"
+    m = mask_secrets(raw)
+    assert tok not in m and key not in m and "xyz" not in m and "hunter2" not in m and "abc" not in m
+    assert "bot<TOKEN>" in m and "<KEY>" in m
+
+    text = format_bug_text("Lỗi <b>x</b> & y", "a<script>" + "x" * 2000, now=datetime(2026, 12, 8, 10, 30, tzinfo=timezone.utc))
+    assert "<script>" not in text and "&lt;script&gt;" in text and "&lt;b&gt;x&lt;/b&gt;" in text
+    assert text.startswith("🐞 <b>[LAMQUET BUG]") and "17:30" in text and "…" in text and len(text) < 1200
+    assert format_bug_text("Đã ổn", ok=True).startswith("✅ <b>[LAMQUET]")
+
+
+def test_t133_bug_alert_cooldown_is_per_key_and_persisted(tmp_path, monkeypatch):
+    """T133: Mỗi loại lỗi (key) chỉ báo 1 lần / cooldown, lưu trong DB (khởi động lại không báo lại); 0 = tắt;
+    chat chặn bot thì bỏ qua chat đó; gửi hỏng hết thì không ghi mốc (lần sau còn báo được)."""
+    import asyncio
+    import sqlite3
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from telegram.error import Forbidden
+    from bug_alert import send_bug_alert
+    from db import init_database
+
+    db = tmp_path / "bug.db"
+    init_database(str(db))
+    monkeypatch.delenv("LAMQUET_BUG_ALERT_COOLDOWN_SECS", raising=False)
+
+    def run(bot, key="k1", now=1_800_000_000.0, **kw):
+        return asyncio.run(send_bug_alert(bot, str(db), [111, 222], key, "Lỗi thử", "chi tiết", now_ts=now, **kw))
+
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=lambda chat_id, **k: SimpleNamespace(message_id=chat_id + 1)))
+    assert run(bot) is True and bot.send_message.await_count == 2
+    assert run(bot, now=1_800_000_000.0 + 3599) is False and bot.send_message.await_count == 2  # trong cooldown
+    assert run(bot, key="k2", now=1_800_000_100.0) is True  # loại lỗi khác vẫn báo
+    assert run(bot, now=1_800_000_000.0 + 3600) is True  # hết cooldown
+
+    # Tin báo được ghi nhớ để tự xoá sau 46 giờ
+    conn = sqlite3.connect(str(db))
+    kinds = {r[0] for r in conn.execute("SELECT kind FROM sent_messages")}
+    conn.close()
+    assert kinds == {"bug"}
+
+    # Chat 111 chặn bot: vẫn gửi chat 222 và tính là đã báo
+    b2 = SimpleNamespace(send_message=AsyncMock(side_effect=lambda chat_id, **k: (_ for _ in ()).throw(Forbidden("blocked")) if chat_id == 111 else SimpleNamespace(message_id=5)))
+    assert run(b2, key="k3") is True
+    # Mọi chat đều lỗi: không ghi mốc, lần sau thử lại được
+    b3 = SimpleNamespace(send_message=AsyncMock(side_effect=Forbidden("blocked")))
+    assert run(b3, key="k4") is False
+    assert run(bot, key="k4", now=1_800_000_001.0) is True
+
+    # Tắt báo lỗi; cooldown tuỳ chỉnh qua tham số / env
+    monkeypatch.setenv("LAMQUET_BUG_ALERT_COOLDOWN_SECS", "0")
+    assert run(bot, key="k5") is False
+    monkeypatch.setenv("LAMQUET_BUG_ALERT_COOLDOWN_SECS", "abc")
+    assert run(bot, key="k5") is True
+    # Không có chat / bot hỏng không làm văng ngoại lệ
+    assert asyncio.run(send_bug_alert(bot, str(db), [], "k6", "x")) is False
+    assert asyncio.run(send_bug_alert(None, str(db), [1], "k7", "x")) is False
+
+
+def test_t134_yahoo_last_ok_marker():
+    """T134: Mốc 'Yahoo trả dữ liệu lần cuối' chỉ nhích khi có 200 (kể cả trang sâu); lỗi 500 không làm mới."""
+    import time
+    import radar_service as rs
+
+    saved = rs._YAHOO_LAST_OK
+    try:
+        rs._YAHOO_LAST_OK = time.time() - 120 * 60
+        assert 119 < rs.yahoo_down_minutes() < 121
+        rs._yahoo_note_status(500, True)
+        rs._yahoo_note_status(500, False)
+        assert rs.yahoo_down_minutes() > 119
+        rs._yahoo_note_status(200, False)
+        assert rs.yahoo_down_minutes() < 1
+    finally:
+        rs._YAHOO_LAST_OK = saved
+        rs._YAHOO_FAIL_STREAK = 0
+        rs._YAHOO_PAUSE_UNTIL = 0.0
+
+
+def test_t135_error_handler_alerts_only_real_errors(tmp_path):
+    """T135: error_handler báo lỗi thật về Telegram, bỏ qua rớt mạng / RetryAfter; lỗi báo không làm văng."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
+    import bot
+    from db import init_database
+
+    db = tmp_path / "eh.db"
+    init_database(str(db))
+    cfg = SimpleNamespace(db_path=str(db), owner_ids=(111,), owner_id=111)
+
+    def run(err, key_cfg=cfg):
+        tg = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=9)))
+        ctx = SimpleNamespace(error=err, bot=tg, bot_data={"config": key_cfg})
+        asyncio.run(bot.error_handler(None, ctx))
+        return tg.send_message.await_count
+
+    assert run(NetworkError("rớt mạng")) == 0
+    assert run(TimedOut()) == 0
+    assert run(RetryAfter(5)) == 0
+    assert run(None) == 0
+    assert run(ValueError("lỗi thật")) == 1
+    assert run(BadRequest("Message is too long")) == 1
+    assert run(ValueError("lỗi thật")) == 0  # cùng loại lỗi trong cooldown
+    assert run(KeyError("k"), key_cfg=None) == 0  # thiếu config: không văng
+
+
+def test_t136_bot_wiring_for_bug_alerts():
+    """T136: vòng radar báo Yahoo mất quá lâu (kiểm sau mỗi lần quét), báo ngoại lệ 3 vòng nền; ngưỡng đọc từ env."""
+    import inspect
+    import os
+    import bot
+
+    src = inspect.getsource(bot.post_init)
+    assert "yahoo_down_minutes()" in src and '"yahoo_down"' in src and '"yahoo_back"' in src
+    assert src.index("scan_today_lighter_lots()") < src.index("yahoo_down_minutes()") < src.index("is_lot_seen_any(c, aid)")
+    for key in ('"radar_loop"', '"cleanup_loop"', '"autoclean_loop"'):
+        assert key in src
+    old = os.environ.pop("LAMQUET_YAHOO_DOWN_ALERT_MINS", None)
+    try:
+        assert bot._yahoo_down_alert_mins() == 90
+        os.environ["LAMQUET_YAHOO_DOWN_ALERT_MINS"] = "30"
+        assert bot._yahoo_down_alert_mins() == 30
+        os.environ["LAMQUET_YAHOO_DOWN_ALERT_MINS"] = "1"
+        assert bot._yahoo_down_alert_mins() == 15  # kẹp tối thiểu 15 phút để không báo oan
+        os.environ["LAMQUET_YAHOO_DOWN_ALERT_MINS"] = "abc"
+        assert bot._yahoo_down_alert_mins() == 90
+    finally:
+        os.environ.pop("LAMQUET_YAHOO_DOWN_ALERT_MINS", None)
+        if old is not None:
+            os.environ["LAMQUET_YAHOO_DOWN_ALERT_MINS"] = old

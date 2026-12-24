@@ -5,7 +5,7 @@ import logging
 import sys
 import time
 from telegram import InlineQueryResultArticle, InputTextMessageContent, Update
-from telegram.error import Forbidden, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
 from telegram.request import HTTPXRequest
 from telegram.ext import (
     AIORateLimiter,
@@ -45,6 +45,7 @@ from handlers.record_mgmt import (
 from handlers.search_handlers import find_command, quick_add_callback, search_callback, text_search_handler
 from handlers.start import help_command, menu_callback, menu_command, start_command
 from repository import mark_update_processed, register_update_if_new
+from bug_alert import send_bug_alert
 from telegram_cleanup import cleanup_old_messages, track_sent
 
 logging.basicConfig(
@@ -157,9 +158,35 @@ async def inline_search_handler(update: Update, context: ContextTypes.DEFAULT_TY
         conn.close()
 
 
+# Yahoo không trả dữ liệu quá số phút này thì báo về Telegram (env LAMQUET_YAHOO_DOWN_ALERT_MINS)
+def _yahoo_down_alert_mins() -> int:
+    import os
+    try:
+        return max(15, int(float(os.getenv("LAMQUET_YAHOO_DOWN_ALERT_MINS", "90") or 90)))
+    except ValueError:
+        return 90
+
+
+def _owner_chat_ids(cfg) -> list[int]:
+    return list(cfg.owner_ids) if getattr(cfg, "owner_ids", None) else ([cfg.owner_id] if getattr(cfg, "owner_id", 0) else [])
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Bắt và log ngoại lệ mà không làm crash bot."""
+    """Bắt và log ngoại lệ mà không làm crash bot; lỗi thật (không phải rớt mạng) thì báo về Telegram cho chủ bot."""
     logger.error(f"Xảy ra lỗi khi xử lý update {update}:", exc_info=context.error)
+    err = context.error
+    # BadRequest là con của NetworkError trong python-telegram-bot nhưng là lỗi thật (tin quá dài, sai HTML...): vẫn báo
+    if err is None or (isinstance(err, (NetworkError, RetryAfter)) and not isinstance(err, BadRequest)):
+        return  # rớt mạng / Telegram bảo chờ: tự hết, không báo
+    try:
+        cfg = context.bot_data.get("config")
+        if cfg is not None:
+            await send_bug_alert(
+                context.bot, cfg.db_path, _owner_chat_ids(cfg), f"handler_{type(err).__name__}",
+                f"Lỗi khi xử lý lệnh: {type(err).__name__}", str(err)[:400],
+            )
+    except Exception as alert_err:
+        logger.warning(f"Không báo được lỗi về Telegram: {alert_err}")
 
 
 async def download_image_bytes(url: str, timeout: float = 6.0) -> bytes | None:
@@ -324,6 +351,24 @@ async def post_init(application: Application) -> None:
 
                             lots = await scan_today_lighter_lots()
 
+                            # Yahoo không trả dữ liệu quá lâu (bị chặn IP / đổi giao diện...) thì báo về Telegram, ổn lại thì báo đã ổn
+                            from radar_service import yahoo_down_minutes
+                            down_mins = yahoo_down_minutes()
+                            if down_mins >= _yahoo_down_alert_mins():
+                                if await send_bug_alert(
+                                    application.bot, cfg.db_path, target_chat_ids, "yahoo_down",
+                                    f"Yahoo không trả dữ liệu đã {int(down_mins)} phút",
+                                    "Radar không quét được lô mới. Thường do Yahoo chặn IP của VPS hoặc VPS mất mạng; bot tự thử lại mỗi 10 phút.",
+                                    cooldown=3 * 3600,
+                                ):
+                                    set_radar_setting(c, "bug_yahoo_down_open", "1")
+                            elif down_mins < 15 and get_radar_setting(c, "bug_yahoo_down_open", default="0") == "1":
+                                await send_bug_alert(
+                                    application.bot, cfg.db_path, target_chat_ids, "yahoo_back",
+                                    "Yahoo đã trả dữ liệu lại, radar hoạt động bình thường", "", cooldown=60, ok=True,
+                                )
+                                set_radar_setting(c, "bug_yahoo_down_open", "0")
+
                             # 1. Gửi thông báo tức thì (Realtime Alert) & Đánh dấu lô đã gửi thành công vào SQLite
                             for lot in lots:
                                 aid = lot.get("auction_id")
@@ -479,6 +524,10 @@ async def post_init(application: Application) -> None:
                         c.close()
             except Exception as loop_err:
                 logger.error(f"Lỗi trong vòng lặp Radar worker: {loop_err}", exc_info=True)
+                await send_bug_alert(
+                    application.bot, cfg.db_path, _owner_chat_ids(cfg), "radar_loop",
+                    f"Vòng radar bị lỗi: {type(loop_err).__name__}", str(loop_err)[:400],
+                )
 
             # Quét định kỳ mỗi 10 phút (600 giây) để bắt chuẩn khung giờ và kịp đặt báo thức 15 phút
             await asyncio.sleep(600)
@@ -496,6 +545,10 @@ async def post_init(application: Application) -> None:
                 await cleanup_old_messages(application.bot, cfg.db_path)
             except Exception as clean_err:
                 logger.error(f"Lỗi trong vòng lặp tự xoá tin Telegram: {clean_err}")
+                await send_bug_alert(
+                    application.bot, cfg.db_path, _owner_chat_ids(cfg), "cleanup_loop",
+                    f"Vòng tự xoá tin bị lỗi: {type(clean_err).__name__}", str(clean_err)[:400],
+                )
             await asyncio.sleep(600)
 
     asyncio.create_task(_telegram_cleanup_loop())
@@ -522,6 +575,10 @@ async def post_init(application: Application) -> None:
                     c.close()
             except Exception as clean_err:
                 logger.error(f"Lỗi trong vòng lặp auto-clean: {clean_err}")
+                await send_bug_alert(
+                    application.bot, cfg.db_path, _owner_chat_ids(cfg), "autoclean_loop",
+                    f"Vòng dọn dữ liệu cũ bị lỗi: {type(clean_err).__name__}", str(clean_err)[:400],
+                )
 
             # Chạy định kỳ mỗi 24 giờ (86400 giây)
             await asyncio.sleep(86400)

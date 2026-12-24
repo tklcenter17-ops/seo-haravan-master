@@ -353,6 +353,55 @@ def is_ending_today(endtime_val: str | int, now_utc: datetime | None = None) -> 
     return True, remain_text, total_mins
 
 
+# Yahoo hay trả 500 "trang không hiển thị" cho cả một IP trong vài chục phút (đo 08/12/2026 trên VPS: cứ 1 lượt quét
+# xong thì 2 lượt sau đó 38/38 request bị 500). Gặp liên tiếp thì tạm nghỉ thay vì bắn tiếp hàng chục request vô ích.
+YAHOO_FAIL_STREAK_LIMIT = 4
+YAHOO_PAUSE_SECS = 300.0
+_YAHOO_FAIL_STREAK = 0
+_YAHOO_PAUSE_UNTIL = 0.0
+_YAHOO_LAST_OK = time.time()  # lần cuối Yahoo trả 200 (lúc khởi động coi như vừa ổn, tránh báo lỗi oan)
+
+
+def yahoo_down_minutes() -> float:
+    """Số phút kể từ lần cuối Yahoo trả dữ liệu (200)."""
+    return max(0.0, (time.time() - _YAHOO_LAST_OK) / 60.0)
+
+
+def yahoo_paused() -> bool:
+    return time.monotonic() < _YAHOO_PAUSE_UNTIL
+
+
+def _yahoo_note_status(status: int, counts: bool) -> None:
+    """Ghi nhận kết quả 1 request: 200 xoá chuỗi lỗi; 5xx ở trang đầu / từ khoá đủ 4 lần liên tiếp thì nghỉ 5 phút.
+
+    Trang sâu của lượt quét bid (b >= 101) trả 500 khi hết dữ liệu là bình thường nên không tính (counts=False).
+    """
+    global _YAHOO_FAIL_STREAK, _YAHOO_PAUSE_UNTIL, _YAHOO_LAST_OK
+    if status == 200:
+        _YAHOO_FAIL_STREAK = 0
+        _YAHOO_LAST_OK = time.time()
+        return
+    if status >= 500 and counts:
+        _YAHOO_FAIL_STREAK += 1
+        if _YAHOO_FAIL_STREAK >= YAHOO_FAIL_STREAK_LIMIT:
+            _YAHOO_FAIL_STREAK = 0
+            _YAHOO_PAUSE_UNTIL = time.monotonic() + YAHOO_PAUSE_SECS
+            logger.warning(f"Yahoo trả 5xx liên tiếp {YAHOO_FAIL_STREAK_LIMIT} lần (nghi bị giới hạn IP), tạm nghỉ {int(YAHOO_PAUSE_SECS)} giây")
+
+
+def build_yahoo_search_url(query: str, category_id: str, offset: int, limit: int, sort_key: str, sort_order: str) -> str:
+    """Dựng thẳng URL chuẩn của Yahoo (không qua chuyển hướng 301/308) để mỗi trang chỉ tốn 1 request.
+
+    Từ khoá: /search/search/<từ khoá>/<danh mục>?exflg=1[&b=..]&n=..&s1=..&o1=..  (b bỏ khi = 1, đúng như Yahoo tự chuyển)
+    Danh mục: /category/list/<danh mục>?b=..&n=..&s1=..&o1=..  (không có dấu / cuối)
+    """
+    if query:
+        path = f"https://auctions.yahoo.co.jp/search/search/{urllib.parse.quote(query, safe='')}/{category_id}"
+        b_part = f"&b={offset}" if offset > 1 else ""
+        return f"{path}?exflg=1{b_part}&n={limit}&s1={sort_key}&o1={sort_order}"
+    return f"https://auctions.yahoo.co.jp/category/list/{category_id}?b={offset}&n={limit}&s1={sort_key}&o1={sort_order}"
+
+
 async def fetch_yahoo_search_full_blocks(
     query: str = "",
     limit: int = 100,
@@ -370,12 +419,10 @@ async def fetch_yahoo_search_full_blocks(
     target_cat = str(category_id).strip() if category_id else LIGHTER_ROOT_CAT
     b_offset = max(1, int(offset or 1))
 
-    if query:
-        encoded_q = urllib.parse.quote_plus(query)
-        # Bắt buộc kèm auccat={target_cat} để giới hạn tìm kiếm trong danh mục bật lửa 26138
-        url = f"https://auctions.yahoo.co.jp/search/search?p={encoded_q}&auccat={target_cat}&exflg=1&b={b_offset}&n={limit}&s1={sort_key}&o1={sort_order}"
-    else:
-        url = f"https://auctions.yahoo.co.jp/category/list/{target_cat}/?b={b_offset}&n={limit}&s1={sort_key}&o1={sort_order}"
+    # Luôn khoá trong danh mục target_cat (26138) và dựng thẳng URL chuẩn của Yahoo, khỏi qua chuyển hướng
+    url = build_yahoo_search_url(query, target_cat, b_offset, limit, sort_key, sort_order)
+    if yahoo_paused():
+        return []  # Yahoo đang chặn IP: nghỉ, khỏi bắn thêm request
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -386,6 +433,7 @@ async def fetch_yahoo_search_full_blocks(
     try:
         async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
             resp = await client.get(url, headers=headers)
+            _yahoo_note_status(resp.status_code, bool(query) or b_offset <= 1)
             if resp.status_code != 200:
                 logger.warning(f"Yahoo search status {resp.status_code} for: {query or category_id}")
                 return []
@@ -776,9 +824,11 @@ async def scan_today_lighter_lots(queries: list[str] | None = None, mode: str = 
     async def _fetch_with_sem(q_or_cat: str, is_cat: bool = False) -> list[dict[str, Any]]:
         async with sem:
             if is_cat:
-                return await fetch_yahoo_search_full_blocks(query="", limit=100, category_id=q_or_cat)
+                res = await fetch_yahoo_search_full_blocks(query="", limit=100, category_id=q_or_cat)
             else:
-                return await fetch_yahoo_search_full_blocks(q_or_cat, limit=100)
+                res = await fetch_yahoo_search_full_blocks(q_or_cat, limit=100)
+            await asyncio.sleep(0.25)  # giãn nhịp: tránh dồn cả chục request/giây làm Yahoo giới hạn IP
+            return res
 
     # 1. Tìm kiếm qua bộ từ khóa
     tasks = [_fetch_with_sem(q) for q in queries]
