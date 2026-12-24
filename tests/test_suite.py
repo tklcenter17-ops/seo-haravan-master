@@ -4667,3 +4667,41 @@ def test_t136_bot_wiring_for_bug_alerts():
         os.environ.pop("LAMQUET_YAHOO_DOWN_ALERT_MINS", None)
         if old is not None:
             os.environ["LAMQUET_YAHOO_DOWN_ALERT_MINS"] = old
+
+
+def test_t137_conflict_alert_only_when_repeated(tmp_path):
+    """T137: Conflict (409) thoáng qua không báo; từ lần thứ 3 trong 10 phút mới báo (nghi có bản bot thứ hai); lỗi khác vẫn báo ngay."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from telegram.error import Conflict
+    import bot
+    from db import init_database
+
+    db = tmp_path / "cf.db"
+    init_database(str(db))
+    cfg = SimpleNamespace(db_path=str(db), owner_ids=(111,), owner_id=111)
+    tg = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=9)))
+    bd = {"config": cfg}
+
+    def hit(err):
+        asyncio.run(bot.error_handler(None, SimpleNamespace(error=err, bot=tg, bot_data=bd)))
+        return tg.send_message.await_count
+
+    c = Conflict("terminated by other getUpdates request")
+    assert hit(c) == 0 and hit(c) == 0  # hai lần đầu: im lặng
+    assert hit(c) == 1  # lần 3 trong 10 phút: báo
+    assert hit(c) == 1  # lần 4: nằm trong cooldown 1 giờ, không báo lại
+
+    # Cửa sổ trượt: các lần cách nhau quá 10 phút thì không cộng dồn
+    d = {}
+    assert bot._conflict_is_persistent(d, now=0.0) is False
+    assert bot._conflict_is_persistent(d, now=700.0) is False
+    assert bot._conflict_is_persistent(d, now=1400.0) is False
+    assert bot._conflict_is_persistent(d, now=1500.0) is False
+    assert bot._conflict_is_persistent(d, now=1550.0) is True
+
+    # Lỗi khác vẫn báo ngay lần đầu
+    tg2 = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=9)))
+    asyncio.run(bot.error_handler(None, SimpleNamespace(error=ValueError("x"), bot=tg2, bot_data={"config": cfg})))
+    assert tg2.send_message.await_count == 1

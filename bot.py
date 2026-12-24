@@ -5,7 +5,7 @@ import logging
 import sys
 import time
 from telegram import InlineQueryResultArticle, InputTextMessageContent, Update
-from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
+from telegram.error import BadRequest, Conflict, Forbidden, NetworkError, RetryAfter, TimedOut
 from telegram.request import HTTPXRequest
 from telegram.ext import (
     AIORateLimiter,
@@ -167,6 +167,20 @@ def _yahoo_down_alert_mins() -> int:
         return 90
 
 
+# Conflict (409 getUpdates) thoáng qua sau khi mạng chập chờn là bình thường; chỉ báo khi lặp lại = nghi có bản bot thứ hai
+CONFLICT_ALERT_COUNT = 3
+CONFLICT_ALERT_WINDOW_SECS = 600.0
+
+
+def _conflict_is_persistent(bot_data: dict, now: float | None = None) -> bool:
+    """Ghi nhận 1 lần Conflict; True khi đã có >= CONFLICT_ALERT_COUNT lần trong CONFLICT_ALERT_WINDOW_SECS giây."""
+    now = time.monotonic() if now is None else now
+    hits = [x for x in bot_data.get("_conflict_hits", []) if now - x < CONFLICT_ALERT_WINDOW_SECS]
+    hits.append(now)
+    bot_data["_conflict_hits"] = hits
+    return len(hits) >= CONFLICT_ALERT_COUNT
+
+
 def _owner_chat_ids(cfg) -> list[int]:
     return list(cfg.owner_ids) if getattr(cfg, "owner_ids", None) else ([cfg.owner_id] if getattr(cfg, "owner_id", 0) else [])
 
@@ -179,6 +193,8 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     if err is None or (isinstance(err, (NetworkError, RetryAfter)) and not isinstance(err, BadRequest)):
         return  # rớt mạng / Telegram bảo chờ: tự hết, không báo
     try:
+        if isinstance(err, Conflict) and not _conflict_is_persistent(context.bot_data):
+            return  # lần đầu / thoáng qua: bot tự chạy lại, chưa báo
         cfg = context.bot_data.get("config")
         if cfg is not None:
             await send_bug_alert(
