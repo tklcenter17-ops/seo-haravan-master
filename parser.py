@@ -1256,19 +1256,47 @@ _CONSUMABLE_QTY_RE = re.compile(
 
 # Chủ thể là phụ kiện (ライターケース, ライター オイル, 化粧箱 5個, ポーチ まとめ...): khi đó 'まとめ' là gom phụ kiện, không phải gom bật lửa
 _ACCESSORY_SUBJECT_RE = re.compile(
-    r"(?:ライター\s*(?:ケース|カバー|ポーチ|オイル|ガス(?!ライター)|用)|"
+    r"(?:ライター\s*(?:ケース|カバー|ポーチ|オイル(?!ライター)|ガス(?!ライター)|用)|"
     r"(?:ケース|カバー|ポーチ|化粧箱|空き箱|空箱|元箱|箱|オイル缶|オイル|インナー|ユニット|フリント|着火石|発火石|ガスボンベ|ボンベ|替え芯|芯)\s*"
     r"(?:\d+\s*(?:点|個|本|缶|箱|枚|セット)|お?まとめ|セット))"
 )
+
+
+# Tên hãng / dòng bật lửa (mỗi phần tử là 1 hãng): tiêu đề liệt kê từ 2 hãng trở lên thường là lô nhiều cây khác nhau
+_MULTI_BRAND_GROUPS = [
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"zippo|ジッポ", r"dupont|デュポン", r"dunhill|ダンヒル", r"cartier|カルティエ", r"ronson|ロンソン",
+        r"maruman|マルマン", r"givenchy|ジバンシ", r"colibri|コリブリ", r"sarome|サロメ", r"prince|プリンス",
+        r"ungaro|ウンガロ", r"versace|ヴェルサーチ|ベルサーチ", r"renoma|レノマ", r"saint\s*laurent|ysl|サンローラン",
+        r"fendi|フェンディ", r"pierre\s*cardin|ピエールカルダン", r"dior|ディオール", r"ricci|ニナリッチ", r"lanvin|ランバン",
+        r"marie\s*claire|マリクレール|マリ\s*クレール", r"davidoff|ダビドフ",
+    )
+]
+_MULTI_BRAND_HINT_RE = re.compile(r"(?:セット|他|など|ミックス|詰め?合わ?せ|アソート)")
+
+
+def _lists_many_brands(text: str) -> bool:
+    """Tiêu đề liệt kê nhiều hãng bật lửa (ví dụ 'ZIPPO ジバンシィ プリンス ... ライター セット')?
+
+    Từ 3 hãng trở lên, hoặc 2 hãng kèm chữ gom (セット / 他 / など / ミックス).
+    """
+    n = sum(1 for g in _MULTI_BRAND_GROUPS if g.search(text or ""))
+    if n >= 3:
+        return True
+    return n >= 2 and bool(_MULTI_BRAND_HINT_RE.search(text or ""))
 
 
 def _has_lot_keyword(text: str) -> bool:
     """Có từ khóa bán gom nhiều cây không (sau khi bỏ các cụm gom ship / nhiều phiên như まとめ買い, おまとめ取引, 複数出品).
 
     Từ bổ sung ('まとめ' đứng riêng, 多数, 色々...) chỉ tính khi chủ thể tiêu đề không phải phụ kiện.
+    Tiêu đề liệt kê nhiều hãng (xem _lists_many_brands) cũng tính là lô.
     """
     t = _NOT_LOT_PHRASE_RE.sub(" ", text or "")
     if any(k in t for k in _LOT_POSITIVE_KEYWORDS):
+        return True
+    if _lists_many_brands(t) and not _ACCESSORY_SUBJECT_RE.search(t):
         return True
     return bool(_EXTRA_LOT_KEYWORD_RE.search(t)) and not _ACCESSORY_SUBJECT_RE.search(t)
 
@@ -1295,7 +1323,10 @@ def extract_actual_lighter_count(title: str, description: str = "") -> tuple[int
 
     # 1. Bóc tách số lượng giả:
     # - Phiên bản giới hạn (ví dụ: 1000個限定, 限定1000個, 500本限定)
-    t_clean = re.sub(r"(?:限定\s*\d+\s*(?:個|本|点|丁|台|セット)|(?:\d+)\s*(?:個|本|点|丁|台|セット)?\s*限定(?:品|モデル)?)", " ", t_clean)
+    t_clean = re.sub(r"(?:限定(?:生産|数)?\s*\d+\s*(?:個|本|点|丁|台|セット)?|(?:\d+)\s*(?:個|本|点|丁|台|セット)?\s*限定(?:品|モデル)?)", " ", t_clean)
+    # - Chữ 本 trong từ khác (本州, 本体, 本日, 本革...) không phải đơn vị đếm; mã hàng dạng 362-0034 không phải số lượng
+    t_clean = re.sub(r"本(?:州|体|日|物|革|当|店|人|場|気|格|来|数|命|番|社|国|土|館|部|編|誌|文)", " ", t_clean)
+    t_clean = re.sub(r"[A-Za-z]*\d+-\d+(?:-\d+)*", " ", t_clean)
     # - Năm sản xuất / Replica (1932, 1933, 1935, 1941, 1937, 1980, 1990, 2000...)
     t_clean = re.sub(r"\b(19\d\d|20\d\d)\b", " ", t_clean)
     # - Dòng model Line 1, Line 2
@@ -1313,7 +1344,7 @@ def extract_actual_lighter_count(title: str, description: str = "") -> tuple[int
 
     # Nếu tiêu đề có dạng "X点セット" nhưng kèm phụ kiện và chỉ có 1 bật lửa
     has_set = re.search(r"(\d+)\s*点セット", title)
-    has_accessories = re.search(r"(?:元箱|箱|ケース|オイル|ガス|フリント|石|保証書|説明書)", full_text)
+    has_accessories = re.search(r"(?:元箱|箱|ケース|オイル(?!ライター)|ガス(?!ライター)|フリント|石|保証書|説明書)", full_text)
     if has_set and has_accessories and not any(k in title for k in ["まとめ", "大量", "詰め合わせ", "本まとめ"]):
         # Nếu có từ 1 cây hoặc không có số lượng cây bật lửa rõ ràng
         m_lighter_cnt = re.search(r"(?:ライター|zippo|ジッポ|デュポン|ダンヒル)\s*[:：\-]?\s*(\d+)\s*(?:本|個|点)", full_text, re.IGNORECASE)
@@ -1322,7 +1353,7 @@ def extract_actual_lighter_count(title: str, description: str = "") -> tuple[int
         elif not m_lighter_cnt:
             # Ví dụ: "ZIPPO 1996 オイルライター フリント オイル缶 3点セット"
             # Chỉ có 1 bật lửa Zippo + 2 phụ kiện (flint + oil)
-            acc_matches = len(re.findall(r"(?:箱|ケース|オイル|ガス|フリント|石|説明書|保証書)", full_text))
+            acc_matches = len(re.findall(r"(?:箱|ケース|オイル(?!ライター)|ガス(?!ライター)|フリント|石|説明書|保証書)", full_text))
             set_num = int(has_set.group(1))
             if set_num - acc_matches <= 1:
                 return 1, False, "Bộ combo phụ kiện chỉ có 1 cây bật lửa"
@@ -1347,6 +1378,7 @@ def extract_actual_lighter_count(title: str, description: str = "") -> tuple[int
         r"(?:lô|set|pack|combo)\s*(\d+)",
         r"(\d+)\s*(?:cây|chiec|chiếc|qua|cái|pcs|items)",
         r"(\d+)\s*個まとめて",
+        r"(\d+)\s*(?:個|本|点|丁|台)\s*(?:入り|入|いり)",
     ]
 
     detected_counts: list[int] = []

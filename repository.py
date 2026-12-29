@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -863,9 +864,28 @@ def get_lot_audit_stats(conn: sqlite3.Connection) -> dict[str, int]:
     return stats
 
 
+DEFAULT_SEEN_LOTS_RETENTION_DAYS = 60
+
+
+def seen_lots_retention_days() -> int:
+    """Số ngày nhớ lô đã gửi về Telegram (env LAMQUET_SEEN_RETENTION_DAYS, mặc định 60, kẹp 3..365).
+
+    Phiên tự đăng lại giữ nguyên mã (kết thúc lại mỗi ngày) nên phải nhớ lâu, nếu không bot gửi lại hằng ngày.
+    """
+    raw = os.getenv("LAMQUET_SEEN_RETENTION_DAYS", "").strip()
+    if not raw:
+        return DEFAULT_SEEN_LOTS_RETENTION_DAYS
+    try:
+        n = int(float(raw))
+    except ValueError:
+        return DEFAULT_SEEN_LOTS_RETENTION_DAYS
+    return max(3, min(n, 365))
+
+
 def prune_old_radar_data(
     conn: sqlite3.Connection,
     retention_days: int = 3,
+    seen_retention_days: int | None = None,
 ) -> dict[str, int]:
     """Xóa an toàn các dữ liệu link radar, audit logs, báo thức và tracking cũ hơn retention_days ngày.
     
@@ -882,6 +902,11 @@ def prune_old_radar_data(
     threshold_date_vn = (now_utc.astimezone(timezone(timedelta(hours=7))) - timedelta(days=retention_days)).strftime("%Y-%m-%d")
     threshold_ts = threshold_dt.timestamp()
 
+    # Bảng lô đã gửi có thể được giữ lâu hơn các bảng còn lại (không truyền = cùng mốc retention_days)
+    seen_days = retention_days if seen_retention_days is None else max(retention_days, int(seen_retention_days))
+    seen_threshold_iso = (now_utc - timedelta(days=seen_days)).isoformat()
+    seen_threshold_date_vn = (now_utc.astimezone(timezone(timedelta(hours=7))) - timedelta(days=seen_days)).strftime("%Y-%m-%d")
+
     result = {
         "audit_logs": 0,
         "seen_lots": 0,
@@ -897,7 +922,7 @@ def prune_old_radar_data(
         result["audit_logs"] = cur.rowcount if cur.rowcount > 0 else 0
 
         # 2. Dọn bảng link radar đã quét cũ
-        cur.execute("DELETE FROM radar_seen_lots WHERE seen_date < ? OR sent_at < ?;", (threshold_date_vn, threshold_iso))
+        cur.execute("DELETE FROM radar_seen_lots WHERE seen_date < ? OR sent_at < ?;", (seen_threshold_date_vn, seen_threshold_iso))
         result["seen_lots"] = cur.rowcount if cur.rowcount > 0 else 0
 
         # 3. Dọn bảng báo thức đã gửi xong cũ

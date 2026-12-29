@@ -36,7 +36,8 @@ _NON_LIGHTER_EXCLUDE_RE = re.compile(
 # Nhóm loại trừ tuyệt đối: thuốc lá điện tử / thuốc lá nung nóng, chỉ bán đá lửa / bấc (loại kể cả khi tiêu đề có chữ ライター)
 _HARD_NON_LIGHTER_RE = re.compile(
     r"(アイコス|iqos|iluma|イルマ|glo|グロー|ploom|プルーム|ベイプ|vape|電子タバコ|電子たばこ|加熱式タバコ|加熱式|ポッド|relx|"
-    r"ドクターベイプ|dr\.vape|myblu|juul|シーシャ|shisha|リキッド|ニコチン|アトマイザー|フリントのみ|替え芯のみ)",
+    r"ドクターベイプ|dr\.vape|myblu|juul|シーシャ|shisha|リキッド|ニコチン|アトマイザー|フリントのみ|替え芯のみ|"
+    r"洋書|写真集|フィールドガイド|ガイドブック|図鑑)",
     re.IGNORECASE,
 )
 
@@ -262,8 +263,104 @@ def zero_bid_price_too_high(lot: dict[str, Any], rate: int = 165) -> bool:
     return round(price * effective_rate) > cap
 
 
-def lot_alert_header(lot_icon: str, lot_tag: str, zero_bid: bool = False) -> str:
+# ---------------------------------------------------------------------------
+# Chặn cứng một số phiên (người dùng bảo không cần nữa) + nhớ lô đã gửi lâu (xem repository.seen_lots_retention_days)
+# ---------------------------------------------------------------------------
+DEFAULT_BLOCKED_AUCTION_IDS = frozenset({"t1087067721", "v1186525765", "t1205573712"})
+
+
+def blocked_auction_ids() -> set[str]:
+    """Mã phiên không bao giờ gửi: danh sách mặc định + env LAMQUET_BLOCK_AUCTION_IDS (cách nhau dấu phẩy / khoảng trắng)."""
+    raw = os.getenv("LAMQUET_BLOCK_AUCTION_IDS", "")
+    extra = {x.strip() for x in re.split(r"[,\s;]+", raw) if x.strip()}
+    return set(DEFAULT_BLOCKED_AUCTION_IDS) | extra
+
+
+def is_blocked_auction(auction_id: Any) -> bool:
+    return str(auction_id or "").strip() in blocked_auction_ids()
+
+
+# ---------------------------------------------------------------------------
+# Lô PHỤ KIỆN quẹt (hộp, vỏ, ruột, đá lửa, bấc...): gửi khi có từ N món trở lên, kèm nhãn riêng
+# ---------------------------------------------------------------------------
+DEFAULT_ACCESSORY_MIN_ITEMS = 5
+
+_ACC_LIGHTER_WORLD_RE = re.compile(
+    r"(ライター|zippo|ジッポ|dunhill|ダンヒル|dupont|デュポン|ronson|ロンソン|maruman|マルマン|cartier|カルティエ|喫煙具)",
+    re.IGNORECASE,
+)
+# Chỉ lấy phụ kiện dạng vỏ / hộp / ruột / linh kiện. Đồ tiêu hao bán lẻ (đá lửa, bấc, dầu, gas) KHÔNG lấy:
+# đo 29/12/2026 chúng chiếm ~50 phiên/ngày, toàn gói mới vài trăm yên (xem LAMQUET_ACCESSORY_MIN_ITEMS để tắt cả đường này)
+_ACC_NOUN_RE = re.compile(
+    r"(ケース|カバー|ポーチ|空箱|空き箱|元箱|化粧箱|ギフトボックス|ボックス|箱|インサイドユニット|インナーユニット|インナー|ユニット|"
+    r"部品|パーツ|オーリング|Oリング|スタンド|ホルダー)"
+)
+# Không lấy: bật lửa dùng một lần, dầu / gas (chất lỏng, bình, lon), vape
+_ACC_NOISE_RE = re.compile(
+    r"(使い捨て|使い切り|使いきり|ディスポ|点火棒|チャッカマン|ライテック|(?<![A-Za-z])BIC(?![a-z])|ビック|"
+    r"大缶|小缶|\d+\s*ml|ミリリットル|ガスフューエル|フューエル|ボンベ|ガス缶|オイル缶|純正オイル|ジッポーオイル|ライターオイル|"
+    r"ガス注入|リキッド|ガスのみ|オイルのみ|フリント|発火石|着火石|替え?芯|ウィック|ウイック|専用ガス)",
+    re.IGNORECASE,
+)
+
+
+# Tiêu đề phụ kiện thuần (ví dụ 'ダンヒルライター ガス漏れ修理用オーリング30個', 'ZIPPO 10個 空ギフトケース'): đi đường phụ kiện,
+# trừ khi người bán ghi gom nhiều bật lửa (まとめ / 大量 / 多数)
+_ACC_PURE_RE = re.compile(r"(オーリング|Oリング|空箱|空き箱|空ギフト|空ケース|ユニットのみ|ケースのみ|箱のみ|部品|パーツ|修理用|交換用)")
+_ACC_LOTWORD_RE = re.compile(r"(まとめ|大量|多数)")
+
+
+def accessory_min_items() -> int:
+    """Số món tối thiểu của lô phụ kiện (env LAMQUET_ACCESSORY_MIN_ITEMS, mặc định 5, 0 = tắt)."""
+    raw = os.getenv("LAMQUET_ACCESSORY_MIN_ITEMS", "").strip()
+    if not raw:
+        return DEFAULT_ACCESSORY_MIN_ITEMS
+    try:
+        n = int(float(raw))
+    except ValueError:
+        return DEFAULT_ACCESSORY_MIN_ITEMS
+    return max(0, min(n, 1000))
+
+
+def _accessory_count(text: str) -> int | None:
+    """Số món lớn nhất ghi trong tiêu đề (bỏ năm, bản giới hạn); None nếu không ghi số."""
+    t = re.sub(r"(?:限定\s*\d+\s*(?:個|本|点|丁|台|セット)|\d+\s*(?:個|本|点|丁|台|セット)?\s*限定)", " ", text)
+    t = re.sub(r"\b(?:19|20)\d\d\b", " ", t)
+    # 本 trong từ khác (本体, 本州...) và mã hàng (P058, Q102, 362-0034) không phải số món
+    t = re.sub(r"本(?:州|体|日|物|革|当|店|人|場|気|格|来|数|命|番|社|国|土|館|部|編|誌|文)", " ", t)
+    t = re.sub(r"\b[A-Za-z]{1,3}\d{2,}\b(?!\s*(?:個|本|点|丁|台|セット))", " ", t)
+    t = re.sub(r"[A-Za-z]*\d+-\d+(?:-\d+)*", " ", t)
+    nums = [int(x) for x in re.findall(r"(\d+)\s*(?:個|点|本|枚|粒|組|セット|ピース|pcs|入)", t, re.IGNORECASE)]
+    nums = [n for n in nums if 2 <= n <= 500]
+    return max(nums) if nums else None
+
+
+def accessory_lot_match(title: str) -> dict[str, Any] | None:
+    """Tiêu đề là LÔ PHỤ KIỆN quẹt (từ accessory_min_items() món trở lên)? Trả {'count': số món hoặc None}, không phải thì None.
+
+    Phải có chữ thuộc thế giới bật lửa + một món phụ kiện; không phải dầu / gas / dùng một lần / vape / hàng thời trang.
+    Có số món thì số đó phải đạt ngưỡng; không có số thì tiêu đề phải ghi rõ nhiều (大量, 多数, từ 2 kg...).
+    """
+    min_items = accessory_min_items()
+    if min_items <= 0 or not title:
+        return None
+    text = unicodedata.normalize("NFKC", title)
+    if not _ACC_LIGHTER_WORLD_RE.search(text) or not _ACC_NOUN_RE.search(text):
+        return None
+    if _ACC_NOISE_RE.search(text) or _HARD_NON_LIGHTER_RE.search(text) or _is_non_lighter_title(text):
+        return None
+    cnt = _accessory_count(text)
+    if cnt is not None:
+        return {"count": cnt} if cnt >= min_items else None
+    return {"count": None} if _title_says_many(text) else None
+
+
+def lot_alert_header(lot_icon: str, lot_tag: str, zero_bid: bool = False, accessory: bool = False) -> str:
     """Dòng tiêu đề tin báo lô mới trên Telegram."""
+    if accessory:
+        if zero_bid:
+            return f"{lot_icon} <b>[YAHOO RADAR] {lot_tag} LÔ PHỤ KIỆN QUẸT, CHƯA AI BID</b>"
+        return f"{lot_icon} <b>[YAHOO RADAR] {lot_tag} PHÁT HIỆN LÔ PHỤ KIỆN QUẸT</b>"
     if zero_bid:
         return f"{lot_icon} <b>[YAHOO RADAR] {lot_tag} LÔ NHIỀU MÓN, CHƯA AI BID</b>"
     return f"{lot_icon} <b>[YAHOO RADAR] {lot_tag} PHÁT HIỆN LÔ MỚI</b>"
@@ -650,6 +747,95 @@ async def fetch_category_bid_sweep(
     return collected
 
 
+# ---------------------------------------------------------------------------
+# Quét SÂU: toàn bộ phiên của danh mục 26138 kết thúc trong hôm nay (JST), xếp theo giờ kết thúc tăng dần.
+# Đo 29/12/2026: ~9.000 phiên / ~90 trang, chạy giãn nhịp mỗi 30 phút (kết quả dùng lại giữa các lượt 10 phút).
+# ---------------------------------------------------------------------------
+DEFAULT_DEEP_SWEEP_MINS = 30
+DEEP_SWEEP_MAX_PAGES = 100
+DEEP_SWEEP_PACE_SECS = 0.6
+_DEEP_SWEEP_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+_DEEP_SWEEP_LAST_COMPLETE = False
+
+
+def deep_sweep_mins() -> int:
+    """Chu kỳ quét sâu, phút (env LAMQUET_DEEP_SWEEP_MINS, mặc định 30, 0 = tắt, tối thiểu 10)."""
+    raw = os.getenv("LAMQUET_DEEP_SWEEP_MINS", "").strip()
+    if not raw:
+        return DEFAULT_DEEP_SWEEP_MINS
+    try:
+        n = int(float(raw))
+    except ValueError:
+        return DEFAULT_DEEP_SWEEP_MINS
+    if n <= 0:
+        return 0
+    return max(10, min(n, 720))
+
+
+async def fetch_category_end_sweep(
+    category_id: str = "26138",
+    max_pages: int = DEEP_SWEEP_MAX_PAGES,
+    pace: float = DEEP_SWEEP_PACE_SECS,
+) -> list[dict[str, Any]]:
+    """Lật từng trang danh mục theo giờ kết thúc tăng dần, dừng khi phiên cuối trang đã sang ngày mai (JST).
+
+    Tuần tự, giãn nhịp `pace` giây mỗi trang để Yahoo không giới hạn IP. Trang đầu lỗi thì trả rỗng;
+    trang giữa lỗi 2 lần liên tiếp thì dừng và trả phần đã lấy (không lưu cache, lượt sau quét lại).
+    """
+    import asyncio
+
+    page_size = 100
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    fails = 0
+    complete = False
+    for page_idx in range(max_pages):
+        if yahoo_paused():
+            break
+        res = await fetch_yahoo_search_full_blocks(
+            query="", limit=page_size, category_id=category_id,
+            offset=1 + page_idx * page_size, sort_key="end", sort_order="a",
+        )
+        if not res:
+            fails += 1
+            if page_idx == 0 or fails >= 2:
+                break
+            await asyncio.sleep(1.5)
+            continue
+        fails = 0
+        for it in res:
+            aid = it.get("auction_id")
+            if aid and aid not in seen:
+                seen.add(aid)
+                items.append(it)
+        last_end = res[-1].get("end_time", "")
+        _, remain_txt, _ = is_ending_today(last_end)
+        if str(remain_txt).startswith("Ngày mai") or len(res) < page_size:
+            complete = True
+            break
+        await asyncio.sleep(pace)
+    logger.info(f"Quét sâu danh mục {category_id} theo giờ kết thúc: {len(items)} phiên, {'đủ hôm nay' if complete else 'chưa đủ (dừng sớm / chạm trần trang)'}")
+    global _DEEP_SWEEP_LAST_COMPLETE
+    _DEEP_SWEEP_LAST_COMPLETE = complete
+    return items
+
+
+async def get_deep_sweep_items() -> list[dict[str, Any]]:
+    """Kết quả quét sâu, dùng lại trong deep_sweep_mins() phút; quét mới khi hết hạn. Tắt (0) thì trả rỗng."""
+    global _DEEP_SWEEP_CACHE
+    mins = deep_sweep_mins()
+    if mins <= 0:
+        return []
+    cached = _DEEP_SWEEP_CACHE
+    # Vòng worker chạy mỗi 10 phút: trừ 60 giây để lượt đúng chu kỳ không bị hụt do lệch nhịp
+    if cached and time.monotonic() - cached[0] < mins * 60 - 60:
+        return [dict(x) for x in cached[1]]
+    items = await fetch_category_end_sweep("26138")
+    if items and _DEEP_SWEEP_LAST_COMPLETE:
+        _DEEP_SWEEP_CACHE = (time.monotonic(), [dict(x) for x in items])
+    return items
+
+
 def classify_lighter_lot_type(title: str) -> tuple[str, str, str]:
     """Phân loại lô bật lửa vào 4 nhóm chính theo yêu cầu người dùng:
     1. 'gas_da': Lot Gas Đá (Bật lửa gas, đá lửa, flint) -> (code='gas_da', tag='[LOT GAS ĐÁ]', icon='⚡')
@@ -787,7 +973,29 @@ BRAND_RADAR_CONFIGS = {
 }
 
 
-async def scan_today_lighter_lots(queries: list[str] | None = None, mode: str = "lot") -> list[dict[str, Any]]:
+def _verify_from_search_item(it: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Xác minh lô bằng dữ liệu của trang tìm kiếm (không tải trang chi tiết). Trả (kết quả xác minh, info đã dựng)."""
+    aid = it.get("auction_id", "")
+    info = {
+        "auction_id": aid,
+        "title": it.get("title", ""),
+        "current_price_jpy": it.get("price_jpy", 0),
+        "bids": it.get("bids", 0),
+        "end_time": it.get("end_time", ""),
+        "remain_text": it.get("remain_text", ""),
+        "remain_mins": it.get("remain_mins", -1),
+        "url": it.get("url") or f"https://auctions.yahoo.co.jp/jp/auction/{aid}",
+        "image_url": it.get("image_url", ""),
+        "shipping_fee_jpy": it.get("shipping_fee_jpy"),
+        "status": "open",
+        "is_fetched": True,
+        "category_id": "26138",
+        "category_path": [{"id": "26138", "name": "ライター"}],
+    }
+    return verify_yahoo_lighter_lot(info), info
+
+
+async def scan_today_lighter_lots(queries: list[str] | None = None, mode: str = "lot", deep: bool = False) -> list[dict[str, Any]]:
     """Quét TOÀN DIỆN tất cả các phiên đấu Yahoo Auctions theo chế độ CHỈ SĂN LOT ĐÃ XÁC MINH:
     
     1. Quét theo bộ từ khóa và danh mục bật lửa Yahoo 42531
@@ -796,6 +1004,11 @@ async def scan_today_lighter_lots(queries: list[str] | None = None, mode: str = 
     4. Xác minh nghiêm ngặt bằng verify_yahoo_lighter_lot (>= 2 cây bật lửa, bán chung cả lot)
     5. Lưu vết audit log vào CSDL
     6. Chỉ trả về danh sách lot đã xác minh (loại bỏ 100% hàng lẻ, phụ kiện và chưa rõ)
+
+    Bổ sung 29/12/2026:
+    - Lô PHỤ KIỆN quẹt (hộp, ruột, đá lửa, bấc, vỏ...) từ 5 món: đường riêng, gắn cờ accessory_lot (chỉ chế độ 'lot').
+    - deep=True (vòng radar nền): quét thêm toàn bộ phiên danh mục 26138 kết thúc hôm nay (lật trang theo giờ kết thúc).
+    - Mã phiên trong blocked_auction_ids() không bao giờ được trả về.
     """
     raw_mode = (mode or "lot").lower().strip()
     if raw_mode in ("gas", "gasda", "gas_da", "da", "flint"):
@@ -837,30 +1050,50 @@ async def scan_today_lighter_lots(queries: list[str] | None = None, mode: str = 
     # Bổ sung quét TRỌN mọi phiên có bid trong danh mục 26138 (không sót phiên nằm ngoài 100 kết quả đầu của từ khóa)
     tasks.append(fetch_category_bid_sweep("26138", concurrency_sem=sem))
 
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    results = list(await asyncio.gather(*tasks, return_exceptions=True))
 
+    # Quét sâu (chỉ vòng radar nền): sau các truy vấn từ khoá, tuần tự và giãn nhịp
+    if deep and deep_sweep_mins() > 0:
+        try:
+            results.append(await get_deep_sweep_items())
+        except Exception as deep_err:
+            logger.warning(f"Lỗi quét sâu danh mục: {deep_err}")
+
+    blocked = blocked_auction_ids()
     for res in results:
         if isinstance(res, Exception):
             logger.warning(f"Lỗi quét query Yahoo: {res}")
             continue
         for it in res:
             aid = it["auction_id"]
-            if aid in all_matched:
+            if aid in all_matched or aid in blocked:
                 continue
 
             title = it.get("title", "")
             bids = it.get("bids", 0)
             endtime_raw = it.get("end_time", "")
 
-            # Bộ lọc sơ bộ danh mục / hàng không phải bật lửa
-            if _is_non_lighter_title(title):
-                continue
-            if not _LIGHTER_INDICATOR_RE.search(title):
-                continue
-
             # Phải có lượt Bid (> 0); riêng lô NHIỀU MÓN chưa ai bid vẫn được giữ lại
             zero_bid = bids <= 0
-            if zero_bid and not zero_bid_bulk_quantity_ok(title):
+
+            # Đường 1: lô bật lửa (bộ lọc như cũ)
+            if _is_non_lighter_title(title) or not _LIGHTER_INDICATOR_RE.search(title):
+                normal_ok = False
+            elif zero_bid and not zero_bid_bulk_quantity_ok(title):
+                normal_ok = False
+            elif mode_cfg["is_lot_only"]:
+                normal_ok = is_lot_title(title)
+            else:
+                match_re = mode_cfg.get("match_re")
+                normal_ok = not (match_re and not match_re.search(title))
+
+            # Đường 2: lô phụ kiện quẹt (chỉ chế độ lô tổng)
+            acc = accessory_lot_match(title) if mode_clean == "lot" else None
+            if acc and _ACC_PURE_RE.search(title) and not _ACC_LOTWORD_RE.search(title):
+                normal_ok = False  # phụ kiện thuần (O-ring, vỏ hộp rỗng, linh kiện...): đi đường phụ kiện, không giả làm lô bật lửa
+            elif acc and not normal_ok and _verify_from_search_item(it)[0].get("is_verified_lot"):
+                acc = None  # thực ra là lô bật lửa nhưng chưa đủ ngưỡng số món: không đổi nhãn thành lô phụ kiện
+            if not normal_ok and not acc:
                 continue
 
             # Bắt buộc kết thúc trong ngày hôm nay
@@ -868,18 +1101,11 @@ async def scan_today_lighter_lots(queries: list[str] | None = None, mode: str = 
             if not is_today:
                 continue
 
-            # Nếu là chế độ lot, kiểm tra sơ bộ tiêu đề
-            if mode_cfg["is_lot_only"]:
-                if not is_lot_title(title):
-                    continue
-            else:
-                match_re = mode_cfg.get("match_re")
-                if match_re and not match_re.search(title):
-                    continue
-
             it["remain_text"] = remain_str
             it["remain_mins"] = remain_mins
             it["zero_bid_bulk"] = zero_bid
+            it["_normal_ok"] = normal_ok
+            it["_acc"] = acc
             all_matched[aid] = it
 
     # 2. Bước xác minh LOT trực tiếp từ dữ liệu tìm kiếm (tốc độ siêu tốc ~8s, không spam 50 request gây lỗi 500 từ Yahoo)
@@ -897,62 +1123,83 @@ async def scan_today_lighter_lots(queries: list[str] | None = None, mode: str = 
         for it in candidate_items:
             aid = it["auction_id"]
             title = it.get("title", "")
+            normal_ok = it.pop("_normal_ok", True)
+            acc = it.pop("_acc", None)
 
-            # Dựng mock info từ dữ liệu search để xác thực lot với parser chuẩn
-            info = {
-                "auction_id": aid,
-                "title": title,
-                "current_price_jpy": it.get("price_jpy", 0),
-                "bids": it.get("bids", 0),
-                "end_time": it.get("end_time", ""),
-                "remain_text": it.get("remain_text", ""),
-                "remain_mins": it.get("remain_mins", -1),
-                "url": it.get("url") or f"https://auctions.yahoo.co.jp/jp/auction/{aid}",
-                "image_url": it.get("image_url", ""),
-                "shipping_fee_jpy": it.get("shipping_fee_jpy"),
-                "status": "open",
-                "is_fetched": True,
-                "category_id": "26138",
-                "category_path": [{"id": "26138", "name": "ライター"}],
-            }
+            verify = None
+            is_lighter_lot = False  # bộ xác minh bật lửa đã nhận đây là lô bật lửa (dù có thể chưa đủ ngưỡng số món)
+            if normal_ok:
+                # Dựng mock info từ dữ liệu search để xác thực lot với parser chuẩn
+                verify, info = _verify_from_search_item(it)
 
-            verify = verify_yahoo_lighter_lot(info)
+                # Lưu vết phân loại audit vào database nếu có kết nối
+                if conn:
+                    try:
+                        save_lot_audit_log(
+                            conn,
+                            auction_id=aid,
+                            title=title,
+                            decision_code=verify["decision_code"],
+                            lighter_count=verify.get("lighter_count"),
+                            condition_label=verify.get("condition_label", ""),
+                            brands=", ".join(verify.get("brands", [])),
+                            evidence_reason=verify.get("evidence_reason", ""),
+                            price_jpy=it.get("price_jpy", 0),
+                            bids=it.get("bids", 0),
+                            end_time=it.get("end_time", ""),
+                            url=info.get("url") or it.get("url", ""),
+                            image_url=info.get("image_url", ""),
+                        )
+                    except Exception:
+                        pass
 
-            # Lưu vết phân loại audit vào database nếu có kết nối
-            if conn:
-                try:
-                    save_lot_audit_log(
-                        conn,
-                        auction_id=aid,
-                        title=title,
-                        decision_code=verify["decision_code"],
-                        lighter_count=verify.get("lighter_count"),
-                        condition_label=verify.get("condition_label", ""),
-                        brands=", ".join(verify.get("brands", [])),
-                        evidence_reason=verify.get("evidence_reason", ""),
-                        price_jpy=it.get("price_jpy", 0),
-                        bids=it.get("bids", 0),
-                        end_time=it.get("end_time", ""),
-                        url=info.get("url") or it.get("url", ""),
-                        image_url=info.get("image_url", ""),
-                    )
-                except Exception:
-                    pass
-
-            # Lọc theo chế độ lot hoặc chế độ thương hiệu
-            if mode_cfg.get("is_lot_only", True):
-                if not verify.get("is_verified_lot"):
-                    continue
+                # Lọc theo chế độ lot hoặc chế độ thương hiệu
                 match_re = mode_cfg.get("match_re")
-                if match_re and not match_re.search(title):
-                    continue
-            else:
-                match_re = mode_cfg.get("match_re")
-                if match_re and not match_re.search(title):
-                    continue
+                accepted = True
+                if mode_cfg.get("is_lot_only", True) and not verify.get("is_verified_lot"):
+                    accepted = False
+                elif match_re and not match_re.search(title):
+                    accepted = False
+                # Lô chưa ai bid: sau khi xác minh vẫn phải đủ số món
+                if accepted and it.get("zero_bid_bulk") and not zero_bid_bulk_quantity_ok(title, verify.get("lighter_count")):
+                    accepted = False
+                is_lighter_lot = bool(verify.get("is_verified_lot"))
+                if not accepted:
+                    verify = None
 
-            # Lô chưa ai bid: sau khi xác minh vẫn phải đủ số món
-            if it.get("zero_bid_bulk") and not zero_bid_bulk_quantity_ok(title, verify.get("lighter_count")):
+            if verify is None:
+                # Lô bật lửa chưa đủ số món (ví dụ 5 cây chưa ai bid) KHÔNG được đổi nhãn thành lô phụ kiện
+                if acc and not is_lighter_lot:
+                    # Lô phụ kiện quẹt: không qua bộ xác minh bật lửa, đã đạt ngưỡng số món ở bước lọc
+                    it.update({
+                        "accessory_lot": True,
+                        "lighter_count": acc.get("count"),
+                        "lot_type_code": "accessory",
+                        "lot_type_tag": "[LÔ PHỤ KIỆN]",
+                        "lot_type_icon": "🧰",
+                        "decision_code": "ACCESSORY_LOT",
+                        "evidence_reason": "Lô phụ kiện quẹt (hộp, vỏ, ruột, đá lửa, bấc...), không phải bật lửa nguyên chiếc",
+                    })
+                    if conn and not normal_ok:
+                        try:
+                            save_lot_audit_log(
+                                conn,
+                                auction_id=aid,
+                                title=title,
+                                decision_code="ACCESSORY_LOT",
+                                lighter_count=acc.get("count"),
+                                condition_label="",
+                                brands="",
+                                evidence_reason=it["evidence_reason"],
+                                price_jpy=it.get("price_jpy", 0),
+                                bids=it.get("bids", 0),
+                                end_time=it.get("end_time", ""),
+                                url=it.get("url", ""),
+                                image_url=it.get("image_url", ""),
+                            )
+                        except Exception:
+                            pass
+                    valid_lots.append(it)
                 continue
 
             lot_code, lot_tag, lot_icon = classify_lighter_lot_type(title)
@@ -1125,6 +1372,8 @@ def curate_top_radar_lots(lots: list[dict[str, Any]], max_items: int = 5) -> lis
     - Loại bỏ các lô giá ảo hoặc không có ai quan tâm.
     - Sắp xếp: Nhiều bids nhất -> Hạn gần nhất -> Lấy tối đa max_items (mặc định 3-5 lô).
     """
+    # Lô phụ kiện chỉ báo riêng lúc phát hiện, không đưa vào điểm tin / báo thức tự động
+    lots = [lot for lot in (lots or []) if not lot.get("accessory_lot")]
     if not lots:
         return []
 

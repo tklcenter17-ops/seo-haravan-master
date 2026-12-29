@@ -4358,7 +4358,7 @@ def test_t126_zero_bid_alert_text_and_bot_wiring():
     assert "chưa rõ số lượng" in zero_bid_note({"zero_bid_bulk": True, "lighter_count": None})
     assert zero_bid_note({"zero_bid_bulk": True}).endswith("\n")
     src = inspect.getsource(bot.post_init)
-    assert "lot_alert_header(lot_icon, lot_tag, bool(lot.get('zero_bid_bulk')))" in src
+    assert "lot_alert_header(lot_icon, lot_tag, bool(lot.get('zero_bid_bulk')), bool(lot.get('accessory_lot')))" in src
     assert "zero_bid_note(lot)" in src
     assert "PHÁT HIỆN LÔ MỚI" not in src  # chữ này chỉ còn nằm trong lot_alert_header
 
@@ -4651,7 +4651,7 @@ def test_t136_bot_wiring_for_bug_alerts():
 
     src = inspect.getsource(bot.post_init)
     assert "yahoo_down_minutes()" in src and '"yahoo_down"' in src and '"yahoo_back"' in src
-    assert src.index("scan_today_lighter_lots()") < src.index("yahoo_down_minutes()") < src.index("is_lot_seen_any(c, aid)")
+    assert src.index("scan_today_lighter_lots(deep=True)") < src.index("yahoo_down_minutes()") < src.index("is_lot_seen_any(c, aid)")
     for key in ('"radar_loop"', '"cleanup_loop"', '"autoclean_loop"'):
         assert key in src
     old = os.environ.pop("LAMQUET_YAHOO_DOWN_ALERT_MINS", None)
@@ -4705,3 +4705,405 @@ def test_t137_conflict_alert_only_when_repeated(tmp_path):
     tg2 = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=9)))
     asyncio.run(bot.error_handler(None, SimpleNamespace(error=ValueError("x"), bot=tg2, bot_data={"config": cfg})))
     assert tg2.send_message.await_count == 1
+
+
+# ---------------------------------------------------------------------------
+# T138 - T145: vòng 29/12 (chặn link lặp, nhớ lô lâu, nới lọc oan, lô phụ kiện, quét sâu)
+# ---------------------------------------------------------------------------
+def _scan_modes(monkeypatch, items, mode="lot", deep=False, sweep_items=None, queries=("ライター 大量",)):
+    """Quét với dữ liệu Yahoo giả: từ khoá trả `items`; trang danh mục (query rỗng) trả các trang trong `sweep_items`
+    (danh sách các trang, mỗi trang là danh sách phiên; trang 1 cũng là trang danh mục thường mà lượt quét nào cũng lấy)."""
+    import asyncio
+    import radar_service as rs
+
+    async def fake_search(query="", limit=100, category_id="", offset=1, sort_key="end", sort_order="a", **kw):
+        if query:
+            return list(items)
+        idx = (offset - 1) // 100
+        pages = sweep_items or []
+        return list(pages[idx]) if idx < len(pages) else []
+
+    async def fake_sweep(*a, **k):
+        return []
+
+    async def no_sleep(*a, **k):
+        return None
+
+    monkeypatch.setattr(rs, "fetch_yahoo_search_full_blocks", fake_search)
+    monkeypatch.setattr(rs, "fetch_category_bid_sweep", fake_sweep)
+    monkeypatch.setattr(rs, "is_ending_today", lambda *a, **k: (True, "còn 2h00m", 120))
+    monkeypatch.setattr(rs, "_DEEP_SWEEP_CACHE", None)
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+
+    def no_db(*a, **k):
+        raise RuntimeError("không dùng DB trong test")
+
+    monkeypatch.setattr(rs, "get_db_connection", no_db)
+    return asyncio.run(rs.scan_today_lighter_lots(queries=list(queries), mode=mode, deep=deep))
+
+
+def test_t138_blocked_auction_ids_never_sent(monkeypatch):
+    """T138: 3 link người dùng bảo bỏ (phiên tự đăng lại mỗi ngày) bị chặn cứng; thêm mã qua env; lô khác vẫn qua."""
+    import radar_service as rs
+
+    monkeypatch.delenv("LAMQUET_BLOCK_AUCTION_IDS", raising=False)
+    assert rs.blocked_auction_ids() == {"t1087067721", "v1186525765", "t1205573712"}
+    assert rs.is_blocked_auction("v1186525765") and not rs.is_blocked_auction("k1")
+    monkeypatch.setenv("LAMQUET_BLOCK_AUCTION_IDS", "zz1, zz2;zz3  zz4")
+    assert {"zz1", "zz2", "zz3", "zz4", "t1087067721"} <= rs.blocked_auction_ids()
+    monkeypatch.setenv("LAMQUET_BLOCK_AUCTION_IDS", "zz1")
+
+    lot = "まとめ売り 19点 ライター 喫煙具 ガスライター オイルライター 喫煙グッズ a5-43"
+    items = [
+        _fake_item("v1186525765", lot, 0, 19000),
+        _fake_item("t1205573712", "火花確認済 まとめ売り ライター 23点 喫煙具 ガスライター オイルライター アークライター y10-47", 0, 20000),
+        _fake_item("zz1", lot, 0, 19000),
+        _fake_item("keep_me", lot, 0, 19000),
+        _fake_item("t1087067721", "ターボライター Cue キュー ツインライトｘ１２本セット/卸/送料無料 ライター", 0, 9120),
+    ]
+    got = {l["auction_id"] for l in _scan_modes(monkeypatch, items)}
+    assert got == {"keep_me"}
+
+
+def test_t139_seen_lots_remembered_long_and_wiring(tmp_path, monkeypatch):
+    """T139: lô đã gửi được nhớ 60 ngày (mặc định) nên phiên tự đăng lại không bị gửi lại; bảng khác vẫn dọn mốc 3 ngày."""
+    import inspect
+    from datetime import datetime, timedelta, timezone
+    import bot
+    import handlers.admin as admin
+    from db import get_db_connection, init_database
+    from repository import prune_old_radar_data, seen_lots_retention_days
+
+    monkeypatch.delenv("LAMQUET_SEEN_RETENTION_DAYS", raising=False)
+    assert seen_lots_retention_days() == 60
+    monkeypatch.setenv("LAMQUET_SEEN_RETENTION_DAYS", "1")
+    assert seen_lots_retention_days() == 3
+    monkeypatch.setenv("LAMQUET_SEEN_RETENTION_DAYS", "9999")
+    assert seen_lots_retention_days() == 365
+    monkeypatch.setenv("LAMQUET_SEEN_RETENTION_DAYS", "abc")
+    assert seen_lots_retention_days() == 60
+
+    db_file = tmp_path / "seen.db"
+    init_database(db_file)
+    conn = get_db_connection(db_file)
+    try:
+        now = datetime.now(timezone.utc)
+
+        def add_seen(aid, days):
+            ts = now - timedelta(days=days)
+            with conn:
+                conn.execute(
+                    "INSERT INTO radar_seen_lots (auction_id, seen_date, title, price_jpy, bids, end_time, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?);",
+                    (aid, ts.strftime("%Y-%m-%d"), "t", 1, 0, "e", ts.isoformat()),
+                )
+            return aid
+
+        for aid, d in (("d1", 1), ("d10", 10), ("d59", 59), ("d70", 70)):
+            add_seen(aid, d)
+        with conn:
+            conn.execute("INSERT INTO yahoo_lot_audit_log (auction_id, title, decision_code, scanned_at) VALUES (?, ?, ?, ?);",
+                         ("aud_old", "x", "SINGLE_ITEM", (now - timedelta(days=10)).isoformat()))
+        res = prune_old_radar_data(conn, retention_days=3, seen_retention_days=60)
+        left = {r[0] for r in conn.execute("SELECT auction_id FROM radar_seen_lots")}
+        assert left == {"d1", "d10", "d59"}  # chỉ bản 70 ngày bị xoá
+        assert res["seen_lots"] == 1 and res["audit_logs"] == 1  # audit vẫn dọn mốc 3 ngày
+        # Lô đã gửi cách đây 10 ngày vẫn được nhận ra sau khi dọn: ngày mai (hay tuần sau) xuất hiện lại thì KHÔNG gửi lại
+        from repository import is_lot_seen_any
+        assert is_lot_seen_any(conn, "d10") is True and is_lot_seen_any(conn, "d59") is True
+        assert is_lot_seen_any(conn, "d70") is False  # quá 60 ngày mới coi như lô mới
+        # Không truyền = như cũ (cùng mốc retention_days)
+        res2 = prune_old_radar_data(conn, retention_days=3)
+        assert res2["seen_lots"] == 2
+        assert {r[0] for r in conn.execute("SELECT auction_id FROM radar_seen_lots")} == {"d1"}
+        # seen_retention_days nhỏ hơn retention_days không làm dọn sớm hơn
+        add_seen("d2", 2)
+        assert prune_old_radar_data(conn, retention_days=3, seen_retention_days=1)["seen_lots"] == 0
+    finally:
+        conn.close()
+
+    assert "seen_retention_days=seen_lots_retention_days()" in inspect.getsource(bot.post_init)
+    assert "seen_retention_days=seen_lots_retention_days()" in inspect.getsource(admin)
+
+
+def test_t140_verifier_no_longer_rejects_real_lots():
+    """T140: 'オイルライター' / 'ガスライター' không còn bị tính là phụ kiện; liệt kê nhiều hãng là lô; hàng lẻ vẫn bị loại."""
+    from parser import verify_yahoo_lighter_lot
+
+    def decide(title):
+        v = verify_yahoo_lighter_lot({
+            "auction_id": "x", "title": title, "current_price_jpy": 1000, "bids": 1, "status": "open",
+            "is_fetched": True, "category_id": "26138", "category_path": [{"id": "26138", "name": "ライター"}],
+        })
+        return v["decision_code"], v["lighter_count"]
+
+    lots = [
+        ("ZIPPO ジッポ PLATINUM PLATING 2点セット オイルライター 喫煙具", 2),
+        ("フェンディ ダンヒル スリム オーバル型 ローラー式 ガスライター ゴールド 2点セット", 2),
+        ("● 310378 / ZIPPO ジッポ オイルライター /ウンガロ ・マルマン ヴィンテージガスライター喫煙具 3点セット / 1223-", 3),
+        ("K15 STデュポン デュポン ライター シルバー ガスライター オイルライター 着火未確認 まとめセット", None),
+        ("Zippo ガスライター オイルライター 喫煙具 ジッポー 喫煙グッズおまとめ", None),
+        ("210777★1円スタート★ZIPPO ジッポ 美品 サンローラン ジバンシィ プリンス オロビアンコ ライター セット タバコ 煙草 喫煙", None),
+        ("ZIPPO ジッポ ライター 5個入りセット 美品", 5),
+    ]
+    for title, cnt in lots:
+        assert decide(title) == ("VERIFIED_LOT", cnt), title
+
+    not_lots = [
+        "ZIPPO ジッポー オイルライター",
+        "ジッポー オイルライター #205 サテンクローム Stain Chrome&ギフトボックスセット（オイル＋フリント+BOX）",
+        "ZIPPO ジッポー オイルライター 1996 美品 ケース付き",
+        "ZIPPO ジッポ オイルライター ギフトセット",
+        "ZIPPO ジッポー ライター オイル缶 フリント セット",
+        "Zippo ライター ケース 3点セット 純正",
+        "ダンヒル ガスライター ローラー式 ゴールド",
+    ]
+    for title in not_lots:
+        assert decide(title)[0] != "VERIFIED_LOT", title
+
+
+def test_t141_accessory_lot_match(monkeypatch):
+    """T141: lô phụ kiện (vỏ, hộp, ruột, linh kiện) từ 5 món; không lấy đồ tiêu hao, dầu, gas, dùng một lần, số món ít."""
+    import radar_service as rs
+
+    monkeypatch.delenv("LAMQUET_ACCESSORY_MIN_ITEMS", raising=False)
+    assert rs.accessory_min_items() == 5
+    ok = {
+        "ZIPPO レギュラー用 空箱 10個セット 保証書付き 紙箱": 10,
+        "ZIPPO スリム用 空箱 50個セット 保証書無し 紙箱 空ケース 10個入り×5ケース": 50,
+        "8個セット インサイドユニットのみ ゴールド＆シルバー オイル＆ガスライター 新品": 8,
+        "デュポンライター 修理用 パーツ 部品 6個セット": 6,
+    }
+    for title, cnt in ok.items():
+        got = rs.accessory_lot_match(title)
+        assert got is not None and got["count"] == cnt, title
+    assert rs.accessory_lot_match("ZIPPO ケース 大量まとめ ジッポ") == {"count": None}
+
+    no = [
+        "ZIPPO スリム用 空箱 3個セット 保証書無し",                     # ít món
+        "ZIPPO 発火石 フリント 6個入り×3組セット 交換用 ジッポライター用",  # đồ tiêu hao
+        "ZIPPO オイルライター 汎用 シルバーフリント 100個ジッポ 着火石",
+        "ZIPPO互換ウィック50本 インサイドユニット オイルライター",
+        "ZIPPO ジッポー オイル缶 133ml 10本 ケース",                   # dầu
+        "使い切りライター 専用ケース 10個 ライテック",                  # dùng một lần
+        "ZIPPO ジッポ オイルライター まとめ 10点",                       # lô bật lửa, không có món phụ kiện
+        "財布 コインケース 10個 まとめ",                                 # không thuộc thế giới bật lửa
+        "",
+    ]
+    for title in no:
+        assert rs.accessory_lot_match(title) is None, title
+
+    monkeypatch.setenv("LAMQUET_ACCESSORY_MIN_ITEMS", "20")
+    assert rs.accessory_lot_match("ZIPPO レギュラー用 空箱 10個セット 保証書付き 紙箱") is None
+    assert rs.accessory_lot_match("ZIPPO スリム用 空箱 50個セット 保証書無し 紙箱") == {"count": 50}
+    monkeypatch.setenv("LAMQUET_ACCESSORY_MIN_ITEMS", "0")
+    assert rs.accessory_lot_match("ZIPPO レギュラー用 空箱 10個セット 保証書付き 紙箱") is None
+
+
+def test_t142_scan_accessory_lots(monkeypatch):
+    """T142: quét ra lô phụ kiện (kèm cờ), không đổi nhãn lô bật lửa thiếu món, chỉ chế độ lô tổng, giá trần 4 triệu vẫn áp."""
+    import radar_service as rs
+
+    monkeypatch.delenv("LAMQUET_ACCESSORY_MIN_ITEMS", raising=False)
+    monkeypatch.delenv("LAMQUET_ZERO_BID_MIN_ITEMS", raising=False)
+    box0 = "ZIPPO スリム用 空箱 10個セット 保証書無し 紙箱"
+    items = [
+        _fake_item("acc_zero", box0, 0, 1500),
+        _fake_item("acc_bid", "ZIPPO レギュラー用 空箱 10個セット 保証書付き 紙箱", 2, 3850),
+        _fake_item("acc_few", "ZIPPO スリム用 空箱 3個セット 保証書無し", 0, 900),
+        _fake_item("flint", "ZIPPO オイルライター 汎用 シルバーフリント 100個ジッポ 着火石 発火石 バルク品", 0, 890),
+        _fake_item("small_lighters", "ZIPPO(ジッポー) ライター キャメル フラダンス５個いりセット デッドストック", 0, 268000),
+        _fake_item("acc_pricey", "ZIPPO スリム用 空箱 20個セット 保証書無し 紙箱", 0, 30000),
+        _fake_item("real_lot", "ZIPPO ジッポー まとめて 3個 ライター", 2, 5000),
+    ]
+    got = {l["auction_id"]: l for l in _scan_modes(monkeypatch, items)}
+    assert set(got) == {"acc_zero", "acc_bid", "acc_pricey", "real_lot"}
+    z = got["acc_zero"]
+    assert z["accessory_lot"] is True and z["zero_bid_bulk"] is True and z["lighter_count"] == 10
+    assert z["lot_type_tag"] == "[LÔ PHỤ KIỆN]" and z["lot_type_icon"] == "🧰" and z["decision_code"] == "ACCESSORY_LOT"
+    assert got["acc_bid"]["accessory_lot"] is True and got["acc_bid"]["zero_bid_bulk"] is False
+    assert not got["real_lot"].get("accessory_lot")
+    assert not any(k.startswith("_") for l in got.values() for k in l)  # không rò khoá tạm
+    # lô phụ kiện chưa ai bid cũng chịu trần 4 triệu đồng: 30.000 yên x 165 = 4,95 triệu
+    assert rs.zero_bid_price_too_high(got["acc_pricey"], 165) is True
+    assert rs.zero_bid_price_too_high(got["acc_zero"], 165) is False
+
+    # Chỉ chế độ lô tổng: chế độ theo hãng không lấy phụ kiện
+    got_z = {l["auction_id"] for l in _scan_modes(monkeypatch, items, mode="zippo")}
+    assert "acc_zero" not in got_z and "acc_bid" not in got_z
+
+    # Tắt bằng env: không còn lô phụ kiện nào
+    monkeypatch.setenv("LAMQUET_ACCESSORY_MIN_ITEMS", "0")
+    got_off = {l["auction_id"] for l in _scan_modes(monkeypatch, items)}
+    assert got_off == {"real_lot"}
+
+
+def test_t143_accessory_header_digest_and_zero_bid_text():
+    """T143: tiêu đề tin riêng cho lô phụ kiện; điểm tin / báo thức tự động bỏ qua lô phụ kiện."""
+    from radar_service import curate_top_radar_lots, lot_alert_header
+
+    h1 = lot_alert_header("🧰", "[LÔ PHỤ KIỆN]", True, True)
+    h2 = lot_alert_header("🧰", "[LÔ PHỤ KIỆN]", False, True)
+    assert "LÔ PHỤ KIỆN QUẸT, CHƯA AI BID" in h1 and "PHÁT HIỆN LÔ PHỤ KIỆN QUẸT" in h2
+    assert "LÔ NHIỀU MÓN" not in h1 and "LÔ NHIỀU MÓN" not in h2
+    assert "LÔ NHIỀU MÓN, CHƯA AI BID" in lot_alert_header("📦", "[X]", True)  # hành vi cũ giữ nguyên
+    assert "PHÁT HIỆN LÔ MỚI" in lot_alert_header("📦", "[X]")
+
+    acc = {"auction_id": "a", "title": "ZIPPO 空箱 10個セット", "bids": 5, "accessory_lot": True, "price_jpy": 1000, "remain_mins": 100}
+    lot = {"auction_id": "b", "title": "ZIPPO まとめ", "bids": 1, "price_jpy": 1000, "remain_mins": 100}
+    assert [x["auction_id"] for x in curate_top_radar_lots([acc, lot], max_items=3)] == ["b"]
+    assert curate_top_radar_lots([acc], max_items=3) == []
+
+
+def _fake_sweep_pages(monkeypatch, pages, sleeps=None):
+    """Giả Yahoo: mỗi lần gọi trả 1 trang trong `pages` (None = trang lỗi/rỗng); trả về danh sách (offset, sort_key)."""
+    import asyncio
+    import radar_service as rs
+
+    calls = []
+
+    async def fake_search(query="", limit=100, category_id="", offset=1, sort_key="end", sort_order="a", **kw):
+        calls.append((offset, sort_key, query))
+        idx = (offset - 1) // 100
+        pg = pages[idx] if idx < len(pages) else None
+        return list(pg) if pg else []
+
+    async def fake_sleep(s, *a, **k):
+        if sleeps is not None:
+            sleeps.append(s)
+
+    monkeypatch.setattr(rs, "fetch_yahoo_search_full_blocks", fake_search)
+    monkeypatch.setattr(rs, "yahoo_paused", lambda: False)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(
+        rs, "is_ending_today",
+        lambda v, *a, **k: (False, "Ngày mai (30/12)", -1) if str(v).startswith("tomorrow") else (True, "còn 1h00m", 60),
+    )
+    return calls
+
+
+def _page(prefix, n=100, last_end="today"):
+    out = []
+    for i in range(n):
+        out.append({"auction_id": f"{prefix}{i}", "title": "t", "price_jpy": 1, "bids": 0,
+                    "end_time": last_end if i == n - 1 else "today"})
+    return out
+
+
+def test_t144_deep_sweep_paging_cache_and_env(monkeypatch):
+    """T144: quét sâu lật trang tới khi hết hôm nay, giãn nhịp, dùng lại kết quả theo chu kỳ, tắt bằng env, lỗi thì không lưu cache."""
+    import asyncio
+    import radar_service as rs
+
+    monkeypatch.delenv("LAMQUET_DEEP_SWEEP_MINS", raising=False)
+    assert rs.deep_sweep_mins() == 30
+    monkeypatch.setenv("LAMQUET_DEEP_SWEEP_MINS", "5")
+    assert rs.deep_sweep_mins() == 10
+    monkeypatch.setenv("LAMQUET_DEEP_SWEEP_MINS", "0")
+    assert rs.deep_sweep_mins() == 0
+    monkeypatch.setenv("LAMQUET_DEEP_SWEEP_MINS", "abc")
+    assert rs.deep_sweep_mins() == 30
+    monkeypatch.delenv("LAMQUET_DEEP_SWEEP_MINS", raising=False)
+
+    # 3 trang đầy, phiên cuối trang 3 đã sang ngày mai -> dừng đúng ở trang 3, theo giờ kết thúc tăng dần
+    sleeps = []
+    pages = [_page("p0_"), _page("p1_"), _page("p2_", last_end="tomorrow"), _page("p3_")]
+    calls = _fake_sweep_pages(monkeypatch, pages, sleeps)
+    got = asyncio.run(rs.fetch_category_end_sweep("26138"))
+    assert len(got) == 300 and len(calls) == 3
+    assert [c[0] for c in calls] == [1, 101, 201] and all(c[1] == "end" and c[2] == "" for c in calls)
+    assert sleeps == [rs.DEEP_SWEEP_PACE_SECS, rs.DEEP_SWEEP_PACE_SECS]  # giãn nhịp giữa các trang, không ngủ sau trang cuối
+    assert rs._DEEP_SWEEP_LAST_COMPLETE is True
+
+    # Trang ngắn (< 100) = hết dữ liệu
+    calls = _fake_sweep_pages(monkeypatch, [_page("q0_"), _page("q1_", n=40)])
+    assert len(asyncio.run(rs.fetch_category_end_sweep("26138"))) == 140 and len(calls) == 2
+
+    # Trang đầu lỗi: trả rỗng, không thử tiếp
+    calls = _fake_sweep_pages(monkeypatch, [None])
+    assert asyncio.run(rs.fetch_category_end_sweep("26138")) == [] and len(calls) == 1
+
+    # Trang giữa lỗi 2 lần liên tiếp: dừng, trả phần đã có, đánh dấu chưa đủ
+    calls = _fake_sweep_pages(monkeypatch, [_page("r0_"), None, None, _page("r3_")])
+    got = asyncio.run(rs.fetch_category_end_sweep("26138"))
+    assert len(got) == 100 and len(calls) == 3 and rs._DEEP_SWEEP_LAST_COMPLETE is False
+
+    # Yahoo đang chặn IP: không bắn request nào
+    calls = _fake_sweep_pages(monkeypatch, [_page("s0_")])
+    monkeypatch.setattr(rs, "yahoo_paused", lambda: True)
+    assert asyncio.run(rs.fetch_category_end_sweep("26138")) == [] and calls == []
+    monkeypatch.setattr(rs, "yahoo_paused", lambda: False)
+
+    # Cache: lượt 2 dùng lại; hết hạn thì quét mới; lỗi giữa chừng thì không lưu
+    monkeypatch.setattr(rs, "_DEEP_SWEEP_CACHE", None)
+    calls = _fake_sweep_pages(monkeypatch, [_page("c0_", n=30)])
+    assert len(asyncio.run(rs.get_deep_sweep_items())) == 30 and len(calls) == 1
+    assert len(asyncio.run(rs.get_deep_sweep_items())) == 30 and len(calls) == 1  # dùng lại
+    stamp, items = rs._DEEP_SWEEP_CACHE
+    monkeypatch.setattr(rs, "_DEEP_SWEEP_CACHE", (stamp - 30 * 60, items))  # hết hạn
+    asyncio.run(rs.get_deep_sweep_items())
+    assert len(calls) == 2
+
+    monkeypatch.setattr(rs, "_DEEP_SWEEP_CACHE", None)
+    calls = _fake_sweep_pages(monkeypatch, [_page("d0_"), None, None])
+    assert len(asyncio.run(rs.get_deep_sweep_items())) == 100
+    assert rs._DEEP_SWEEP_CACHE is None  # quét chưa đủ: lượt sau quét lại
+
+    # Tắt bằng env
+    monkeypatch.setenv("LAMQUET_DEEP_SWEEP_MINS", "0")
+    calls = _fake_sweep_pages(monkeypatch, [_page("e0_")])
+    assert asyncio.run(rs.get_deep_sweep_items()) == [] and calls == []
+
+
+def test_t145_scan_deep_flag_adds_sweep_results(monkeypatch):
+    """T145: deep=True lấy thêm lô từ quét sâu (kể cả lô không có trong kết quả từ khoá); deep=False không đụng tới."""
+    lot_title = "ZIPPO ジッポー オイルライター ガスライター 大量まとめ 計30点 喫煙具"
+    filler = [_fake_item(f"filler{i}", "tạp hoá", 0, 100) for i in range(100)]  # trang 1 đầy, không phải bật lửa
+    sweep = [filler, [_fake_item("only_in_sweep", lot_title, 0, 9000)]]
+    monkeypatch.delenv("LAMQUET_DEEP_SWEEP_MINS", raising=False)
+    monkeypatch.delenv("LAMQUET_ZERO_BID_MIN_ITEMS", raising=False)
+
+    shallow = {l["auction_id"] for l in _scan_modes(monkeypatch, [], deep=False, sweep_items=sweep)}
+    assert shallow == set()
+    deep = {l["auction_id"]: l for l in _scan_modes(monkeypatch, [], deep=True, sweep_items=sweep)}
+    assert set(deep) == {"only_in_sweep"} and deep["only_in_sweep"]["zero_bid_bulk"] is True
+
+    # Trùng với kết quả từ khoá thì chỉ tính một lần
+    both = _scan_modes(monkeypatch, sweep[1], deep=True, sweep_items=sweep)
+    assert [l["auction_id"] for l in both] == ["only_in_sweep"]
+
+    # Quét sâu tắt bằng env thì deep=True cũng không quét thêm
+    monkeypatch.setenv("LAMQUET_DEEP_SWEEP_MINS", "0")
+    assert _scan_modes(monkeypatch, [], deep=True, sweep_items=sweep) == []
+
+
+def test_t146_false_counts_books_and_pure_accessories(monkeypatch):
+    """T146: 本州 / mã hàng / 限定生産 không thành số cây; sách ảnh không phải bật lửa; phụ kiện thuần đi đường phụ kiện."""
+    import radar_service as rs
+    from parser import extract_actual_lighter_count
+
+    for title in (
+        "ウインドミル 内燃式ガスライター Zag オレンジ362-0034 本州九州四国送料無料",
+        "ZIPPO FB200+リアルカーボンファイバーシート巻き【限定生産50個】レア/希少/貴重/廃盤/絶版品",
+        "ZIPPO ジッポ 限定数 300個 マルボロ 1937レプリカ",
+    ):
+        assert extract_actual_lighter_count(title, "")[0] is None, title
+    assert extract_actual_lighter_count("ZIPPO 3本セット", "")[0] == 3
+    assert extract_actual_lighter_count("ライター まとめ 20点 ジャンク", "")[0] == 20
+
+    # Số món phụ kiện: bỏ 本体, mã hàng P058
+    assert rs.accessory_lot_match("P058 本体未開封 ZIPPO ジッポーライター ターコイズ ケース付き") is None
+
+    # Sách / ảnh tập về Zippo: không phải bật lửa, không vào lô nào
+    book = "【国内発送 】ZIPPO ジッポーライター フィールドガイド 洋書 Warmans Zippo Lighters Field Guide 英語 写真 約500点掲載 写真集"
+    assert rs._is_non_lighter_title(book) is True
+    monkeypatch.delenv("LAMQUET_ACCESSORY_MIN_ITEMS", raising=False)
+    items = [
+        _fake_item("book", book, 0, 11800),
+        _fake_item("oring", "ダンヒルライター ローラータイプ ガス漏れ修理用オーリング30個", 0, 1000),
+        _fake_item("gift_cases", "ZIPPO純製 10個 アーマー専用 空ギフトケース 新品", 0, 4980),
+        _fake_item("lot_with_box", "ZIPPO ジッポ ライター 12点 まとめ 空箱付き 着火未確認", 0, 9000),
+    ]
+    got = {l["auction_id"]: l for l in _scan_modes(monkeypatch, items)}
+    assert set(got) == {"oring", "gift_cases", "lot_with_box"}
+    assert got["oring"]["accessory_lot"] is True and got["gift_cases"]["accessory_lot"] is True
+    assert not got["lot_with_box"].get("accessory_lot")  # có まとめ 12 cây: vẫn là lô bật lửa

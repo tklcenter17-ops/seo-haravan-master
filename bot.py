@@ -365,7 +365,7 @@ async def post_init(application: Application) -> None:
                             min_vn = now_vn.minute
                             rate = get_exchange_rate(c)
 
-                            lots = await scan_today_lighter_lots()
+                            lots = await scan_today_lighter_lots(deep=True)
 
                             # Yahoo không trả dữ liệu quá lâu (bị chặn IP / đổi giao diện...) thì báo về Telegram, ổn lại thì báo đã ổn
                             from radar_service import yahoo_down_minutes
@@ -421,7 +421,7 @@ async def post_init(application: Application) -> None:
                                             logger.debug(f"AI Vision soi lô {aid} bỏ qua do: {ai_err}")
 
                                     alert_text = (
-                                        f"{lot_alert_header(lot_icon, lot_tag, bool(lot.get('zero_bid_bulk')))}\n"
+                                        f"{lot_alert_header(lot_icon, lot_tag, bool(lot.get('zero_bid_bulk')), bool(lot.get('accessory_lot')))}\n"
                                         f"━━━━━━━━━━━━━━━━━━━━━\n"
                                         f"📦 <b>{title[:100]}</b>\n"
                                         f"💰 Giá sàn: <b>{price:,} yên</b> (~{price_vnd:,} đ) | 🔨 Bids: <b>{bids}</b>\n"
@@ -572,14 +572,14 @@ async def post_init(application: Application) -> None:
     # 4. Khởi động vòng lặp tự động dọn dẹp link radar và audit logs cũ quá 3 ngày (chu kỳ 24h)
     async def _auto_clean_worker_loop():
         await asyncio.sleep(300)  # Đợi 5 phút sau khi khởi động bot
-        from repository import prune_old_radar_data, vacuum_database
+        from repository import prune_old_radar_data, seen_lots_retention_days, vacuum_database
 
         logger.info("Đã kích hoạt vòng lặp tự động dọn dẹp dữ liệu cũ quá 3 ngày (chu kỳ 24 giờ).")
         while True:
             try:
                 c = get_db_connection(cfg.db_path)
                 try:
-                    res = prune_old_radar_data(c, retention_days=3)
+                    res = prune_old_radar_data(c, retention_days=3, seen_retention_days=seen_lots_retention_days())
                     if res["total"] > 0:
                         vacuum_database(c)
                         logger.info(

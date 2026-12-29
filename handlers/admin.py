@@ -12,6 +12,7 @@ from repository import (
     export_records_json,
     get_db_file_size_bytes,
     prune_old_radar_data,
+    seen_lots_retention_days,
     vacuum_database,
 )
 
@@ -191,7 +192,7 @@ async def clean_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     conn = get_db_connection(db_path)
     try:
-        res = prune_old_radar_data(conn, retention_days=days)
+        res = prune_old_radar_data(conn, retention_days=days, seen_retention_days=seen_lots_retention_days())
         vacuum_database(conn)
     finally:
         conn.close()
