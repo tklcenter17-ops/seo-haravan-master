@@ -5269,3 +5269,32 @@ def test_t151_threshold_five_and_consumable_packs(monkeypatch):
         assert not ok(title), title
     assert ok("ZIPPO メンテナンス済み 8個 まとめ")
     assert rs.DEEP_SWEEP_MAX_PAGES >= 130
+
+
+def test_t152_nguoi_la_bi_chan_han():
+    """T152: người lạ gửi lệnh thì không handler nào chạy và bot không trả lời; chủ bot vẫn đi tiếp."""
+    import asyncio
+    from types import SimpleNamespace
+    import pytest
+    from telegram.ext import ApplicationHandlerStop
+    import bot as bot_mod
+
+    replies = []
+
+    async def reply_text(*args, **kwargs):
+        replies.append(args)
+
+    def make_update(uid):
+        return SimpleNamespace(
+            update_id=0,
+            effective_user=SimpleNamespace(id=uid, username="x"),
+            effective_message=SimpleNamespace(text="/stats", reply_text=reply_text),
+            effective_chat=SimpleNamespace(type="private"),
+            callback_query=None,
+        )
+
+    ctx = SimpleNamespace(bot_data={"config": SimpleNamespace(owner_ids=(111,), owner_id=111, db_path=None)})
+    with pytest.raises(ApplicationHandlerStop):
+        asyncio.run(bot_mod.auth_and_idempotency_middleware(make_update(999), ctx))
+    assert replies == []
+    asyncio.run(bot_mod.auth_and_idempotency_middleware(make_update(111), ctx))

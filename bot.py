@@ -10,6 +10,7 @@ from telegram.request import HTTPXRequest
 from telegram.ext import (
     AIORateLimiter,
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -88,12 +89,8 @@ async def auth_and_idempotency_middleware(update: Update, context: ContextTypes.
     # 1. Kiểm tra quyền sở hữu
     if not user or user.id not in allowed_owners:
         logger.warning(f"⛔ TỪ CHỐI USER: user_id={user.id if user else None} không thuộc danh sách owner_ids={allowed_owners}")
-        if update.effective_message:
-            try:
-                await update.effective_message.reply_text(f"⛔ Bạn không có quyền truy cập bot này (ID của bạn: {user.id if user else 'unknown'}).")
-            except Exception as e:
-                logger.warning(f"Không thể gửi tin từ chối: {e}")
-        return
+        # Im lặng và dừng hẳn: chỉ return thì các handler nhóm sau vẫn chạy lệnh cho người lạ
+        raise ApplicationHandlerStop
 
     # 2. Kiểm tra Idempotency cho update
     if update.update_id:
