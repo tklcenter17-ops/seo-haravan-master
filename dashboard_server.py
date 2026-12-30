@@ -1,12 +1,16 @@
 """Máy chủ HTTP siêu nhẹ phục vụ Telegram WebApp Dashboard và REST API."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import threading
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from config import AppConfig
 from db import get_db_connection
@@ -15,6 +19,19 @@ from repository import get_exchange_rate
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+ACCESS_COOKIE = "lamquet_dash"
+ACCESS_COOKIE_SECS = 30 * 24 * 3600
+
+
+def dashboard_access_key(config: AppConfig) -> str:
+    """Mã mở dashboard, sinh từ bot token (không suy ngược được token); đổi token là mã cũ hết hiệu lực."""
+    return hmac.new(config.bot_token.encode("utf-8"), b"lamquet-dashboard-v1", hashlib.sha256).hexdigest()[:40]
+
+
+def dashboard_url_with_key(url: str, config: AppConfig) -> str:
+    """Gắn mã vào link dashboard để đặt trong nút của bot."""
+    return f"{url}{'&' if '?' in url else '?'}k={dashboard_access_key(config)}"
 
 
 class DashboardHTTPHandler(BaseHTTPRequestHandler):
@@ -39,8 +56,54 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _key_ok(self, key: str) -> bool:
+        if not self.config or not self.config.bot_token or not key:
+            return False
+        return hmac.compare_digest(key.encode("utf-8"), dashboard_access_key(self.config).encode("utf-8"))
+
+    def _url_key(self) -> str:
+        return (parse_qs(urlsplit(self.path).query).get("k") or [""])[0]
+
+    def _cookie_key(self) -> str:
+        try:
+            morsel = SimpleCookie(self.headers.get("Cookie", "")).get(ACCESS_COOKIE)
+        except Exception:
+            return ""
+        return morsel.value if morsel else ""
+
+    def _authorized(self) -> bool:
+        return self._key_ok(self._cookie_key()) or self._key_ok(self._url_key())
+
+    def _deny(self, path: str) -> None:
+        self.close_connection = True
+        if path.startswith("/api/"):
+            self._send_json({"error": "Cần mở dashboard từ nút trong bot"}, status=403)
+        else:
+            self._send_html(
+                "<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width'>"
+                "<p style='font:16px sans-serif;margin:24px'>Trang này đã khoá. Mở bằng nút trong bot Telegram.</p>",
+                status=403,
+            )
+
     def do_GET(self) -> None:
         path = self.path.split("?")[0]
+
+        if path != "/healthz" and not self._authorized():
+            self._deny(path)
+            return
+
+        if path in ("/", "/dashboard", "/webapp") and self._key_ok(self._url_key()):
+            # Mã trong link chỉ dùng một lần để đổi lấy cookie, rồi biến khỏi thanh địa chỉ
+            self.send_response(303)
+            self.send_header("Location", path)
+            self.send_header(
+                "Set-Cookie",
+                f"{ACCESS_COOKIE}={self._url_key()}; Path=/; Max-Age={ACCESS_COOKIE_SECS}; HttpOnly; SameSite=Lax",
+            )
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
 
         if path in ("/", "/dashboard", "/webapp"):
             html_file = STATIC_DIR / "dashboard.html"
@@ -206,6 +269,10 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = self.path.split("?")[0]
+        if not self._authorized():
+            self._deny(path)
+            return
+
         if path == "/api/radar/report_mistake":
             try:
                 content_length = int(self.headers.get("Content-Length", 0))

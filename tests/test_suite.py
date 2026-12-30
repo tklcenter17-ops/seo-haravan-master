@@ -1754,7 +1754,7 @@ def test_t39_dashboard_server_stats_api(test_db, tmp_path):
     import socket
     import urllib.request
     from config import AppConfig
-    from dashboard_server import start_dashboard_server
+    from dashboard_server import dashboard_access_key, start_dashboard_server
     from repository import create_record, set_bid_cap, set_exchange_rate
     from models import BidCap, Record
 
@@ -1817,7 +1817,7 @@ def test_t39_dashboard_server_stats_api(test_db, tmp_path):
     assert server is not None
 
     try:
-        url = f"http://127.0.0.1:{free_port}/api/stats"
+        url = f"http://127.0.0.1:{free_port}/api/stats?k={dashboard_access_key(cfg)}"
         with urllib.request.urlopen(url, timeout=3) as resp:
             assert resp.status == 200
             data = json.loads(resp.read().decode("utf-8"))
@@ -1837,7 +1837,7 @@ def test_t40_dashboard_server_records_and_html(test_db, tmp_path):
     import socket
     import urllib.request
     from config import AppConfig
-    from dashboard_server import start_dashboard_server
+    from dashboard_server import dashboard_access_key, start_dashboard_server
 
     conn = test_db
     db_path = tmp_path / "test_vault.db"
@@ -1857,13 +1857,14 @@ def test_t40_dashboard_server_records_and_html(test_db, tmp_path):
             assert r.read() == b"OK"
 
         # 2. API Records
-        with urllib.request.urlopen(f"http://127.0.0.1:{free_port}/api/records", timeout=3) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{free_port}/api/records?k={dashboard_access_key(cfg)}", timeout=3) as r:
             assert r.status == 200
             records = json.loads(r.read().decode("utf-8"))
             assert isinstance(records, list)
 
         # 3. WebApp Dashboard HTML
-        with urllib.request.urlopen(f"http://127.0.0.1:{free_port}/dashboard", timeout=3) as r:
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+        with opener.open(f"http://127.0.0.1:{free_port}/dashboard?k={dashboard_access_key(cfg)}", timeout=3) as r:
             assert r.status == 200
             html = r.read().decode("utf-8")
             assert "LamQuet Vault" in html
@@ -5298,3 +5299,70 @@ def test_t152_nguoi_la_bi_chan_han():
         asyncio.run(bot_mod.auth_and_idempotency_middleware(make_update(999), ctx))
     assert replies == []
     asyncio.run(bot_mod.auth_and_idempotency_middleware(make_update(111), ctx))
+
+
+def test_t153_dashboard_khoa_bang_ma(tmp_path):
+    """T153: không mã / sai mã bị 403 ở mọi trang và API (cả ghi); đúng mã đổi lấy cookie rồi dùng được."""
+    import socket
+    import urllib.error
+    import urllib.request
+    from config import AppConfig
+    from dashboard_server import dashboard_access_key, dashboard_url_with_key, start_dashboard_server
+    from db import get_db_connection, init_database
+
+    db_path = tmp_path / "t153.db"
+    init_database(db_path)
+    cfg = AppConfig(bot_token="1:abc", owner_id=1, db_path=db_path, backup_dir=tmp_path, price_high_threshold_jpy=50000)
+    with socket.socket() as s:
+        s.bind(("", 0))
+        port = s.getsockname()[1]
+    server = start_dashboard_server(cfg, port=port)
+    base = f"http://127.0.0.1:{port}"
+
+    def status(path, data=None, cookie=None):
+        req = urllib.request.Request(base + path, data=data, headers={"Cookie": cookie} if cookie else {})
+        try:
+            with urllib.request.urlopen(req, timeout=3) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    def kanban_count():
+        conn = get_db_connection(db_path)
+        try:
+            return conn.execute("SELECT COUNT(*) FROM kanban_items").fetchone()[0]
+        finally:
+            conn.close()
+
+    try:
+        reads = ["/", "/dashboard", "/webapp", "/api/stats", "/api/records", "/api/radars", "/api/radar/audit",
+                 "/api/radar/audit_stats", "/api/kanban"]
+        writes = ["/api/radar/report_mistake", "/api/kanban/move", "/api/kanban/add", "/api/kanban/update", "/api/kanban/delete"]
+        body = b'{"title": "x", "item_id": 1}'
+        for p in reads:
+            assert status(p) == 403, p
+            assert status(p + "?k=sai") == 403, p
+            assert status(p, cookie="lamquet_dash=sai") == 403, p
+        before = kanban_count()
+        for p in writes:
+            assert status(p, data=body) == 403, p
+        assert kanban_count() == before
+        assert status("/healthz") == 200
+
+        jar = urllib.request.HTTPCookieProcessor()
+        opener = urllib.request.build_opener(jar)
+        with opener.open(dashboard_url_with_key(base + "/dashboard", cfg), timeout=3) as r:
+            assert r.status == 200
+            assert r.geturl() == base + "/dashboard"  # mã không còn trên thanh địa chỉ
+        for p in reads:
+            with opener.open(base + p, timeout=3) as r:
+                assert r.status == 200, p
+        with opener.open(base + "/api/kanban/add", data=body, timeout=3) as r:
+            assert r.status == 200
+        assert kanban_count() == before + 1
+        assert "abc" not in dashboard_access_key(cfg)
+        assert dashboard_access_key(cfg) != dashboard_access_key(AppConfig(
+            bot_token="1:khac", owner_id=1, db_path=db_path, backup_dir=tmp_path, price_high_threshold_jpy=50000))
+    finally:
+        server.shutdown()
+        server.server_close()

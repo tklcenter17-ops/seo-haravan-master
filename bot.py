@@ -21,7 +21,7 @@ from telegram.ext import (
 )
 
 from config import AppConfig, load_config, save_owner_id_to_env
-from dashboard_server import start_dashboard_server
+from dashboard_server import dashboard_url_with_key, start_dashboard_server
 from db import get_db_connection, init_database
 from handlers.admin import cancel_command, clean_command, export_command, rate_command, stats_command
 from handlers.caps import cap_callback, cap_command
@@ -628,6 +628,7 @@ async def dashboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     webapp_url = os.environ.get("WEBAPP_URL") or os.environ.get("DASHBOARD_URL")
     if not webapp_url:
         webapp_url = f"http://103.166.185.85:{port}/dashboard"
+    webapp_url = dashboard_url_with_key(webapp_url, context.bot_data["config"])
 
     keyboard = []
     if webapp_url.startswith("https://"):
@@ -645,7 +646,7 @@ async def dashboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         "• <b>Thẻ hình ảnh (Card Grid)</b>: Chi tiết từng cây Dupont, Dunhill, Zippo...\n"
         "• <b>Thống kê danh mục & Tỷ trọng</b>: Dupont / Dunhill / Zippo trực quan\n"
         "• <b>Live Radar & Đồng hồ đếm ngược</b>: Canh đấu giá theo thời gian thực!\n\n"
-        f"🔗 <b>Đường dẫn:</b> <code>{webapp_url}</code>"
+        "🔒 <b>Trang đã khoá:</b> chỉ mở được bằng nút bên dưới, đừng chuyển nút này cho người khác."
     )
     if update.effective_message:
         await update.effective_message.reply_html(msg, reply_markup=reply_markup)
