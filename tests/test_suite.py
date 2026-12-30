@@ -4233,12 +4233,12 @@ def test_t123_zero_bid_bulk_quantity_rules(monkeypatch):
     import radar_service as rs
 
     monkeypatch.delenv("LAMQUET_ZERO_BID_MIN_ITEMS", raising=False)
-    assert rs.zero_bid_min_items() == 10
+    assert rs.zero_bid_min_items() == 5
     assert rs.is_lot_title(EXAMPLE_ZERO_BID_TITLE)
     assert "ライター 多数" in rs.LOT_SEARCH_QUERIES and "ZIPPO 大量" in rs.LOT_SEARCH_QUERIES
 
     ok = rs.zero_bid_bulk_quantity_ok
-    # Báo: lô mẫu của khách (大量, không ghi số), có số từ 10 món, cân nặng, số "山"
+    # Báo: lô mẫu của khách (大量, không ghi số), có số từ 5 món, cân nặng, số "山"
     assert ok(EXAMPLE_ZERO_BID_TITLE)
     assert ok("ZIPPO ジッポー 20個セット まとめ売り ヴィンテージ")
     assert ok("ライター まとめ売り 10点 ZIPPO")
@@ -4247,7 +4247,8 @@ def test_t123_zero_bid_bulk_quantity_rules(monkeypatch):
     assert ok("Yves Saint Laurent ガスライター５山 まとめ売り")  # chữ số toàn chiều rộng
     assert ok("ガスライター まとめ 多数 中古 現状品")
     # Không báo: ít món, không ghi nhiều, chỉ ghi "まとめ"
-    assert not ok("ライター まとめ売り 9点 ZIPPO")
+    assert ok("ライター まとめ売り 9点 ZIPPO")
+    assert not ok("ライター まとめ売り 4点 ZIPPO")
     assert not ok("ZIPPO ジッポー まとめて 2個 ライター")
     assert not ok("ライター まとめ売り ジャンク")
     assert not ok("ガスライター まとめて 4山")
@@ -4264,7 +4265,8 @@ def test_t123_zero_bid_bulk_quantity_rules(monkeypatch):
     assert not ok("イムコ ガスフューエル ガスボンベ 12本セット ガスライター充填用")
     # Số món truyền sẵn (đã xác minh) được ưu tiên dùng
     assert ok("ライター まとめ", 12)
-    assert not ok("ライター 大量 まとめ", 5)
+    assert ok("ライター 大量 まとめ", 5)
+    assert not ok("ライター 大量 まとめ", 4)
 
     # Chỉnh ngưỡng / tắt bằng biến môi trường
     monkeypatch.setenv("LAMQUET_ZERO_BID_MIN_ITEMS", "20")
@@ -4273,7 +4275,7 @@ def test_t123_zero_bid_bulk_quantity_rules(monkeypatch):
     monkeypatch.setenv("LAMQUET_ZERO_BID_MIN_ITEMS", "0")
     assert not ok(EXAMPLE_ZERO_BID_TITLE)
     monkeypatch.setenv("LAMQUET_ZERO_BID_MIN_ITEMS", "abc")
-    assert rs.zero_bid_min_items() == 10
+    assert rs.zero_bid_min_items() == 5
     monkeypatch.setenv("LAMQUET_ZERO_BID_MIN_ITEMS", "99999")
     assert rs.zero_bid_min_items() == 1000
 
@@ -4911,7 +4913,7 @@ def test_t142_scan_accessory_lots(monkeypatch):
         _fake_item("acc_bid", "ZIPPO レギュラー用 空箱 10個セット 保証書付き 紙箱", 2, 3850),
         _fake_item("acc_few", "ZIPPO スリム用 空箱 3個セット 保証書無し", 0, 900),
         _fake_item("flint", "ZIPPO オイルライター 汎用 シルバーフリント 100個ジッポ 着火石 発火石 バルク品", 0, 890),
-        _fake_item("small_lighters", "ZIPPO(ジッポー) ライター キャメル フラダンス５個いりセット デッドストック", 0, 268000),
+        _fake_item("small_lighters", "ZIPPO(ジッポー) ライター キャメル フラダンス４個いりセット デッドストック", 0, 268000),
         _fake_item("acc_pricey", "ZIPPO スリム用 空箱 20個セット 保証書無し 紙箱", 0, 30000),
         _fake_item("real_lot", "ZIPPO ジッポー まとめて 3個 ライター", 2, 5000),
     ]
@@ -5107,3 +5109,163 @@ def test_t146_false_counts_books_and_pure_accessories(monkeypatch):
     assert set(got) == {"oring", "gift_cases", "lot_with_box"}
     assert got["oring"]["accessory_lot"] is True and got["gift_cases"]["accessory_lot"] is True
     assert not got["lot_with_box"].get("accessory_lot")  # có まとめ 12 cây: vẫn là lô bật lửa
+
+
+# ---------------------------------------------------------------------------
+# T147 - T151 (30/12/2026): tìm ngoài danh mục, trần quét sâu, lô nhiều hãng không ghi số, ngưỡng 5 món
+# ---------------------------------------------------------------------------
+
+
+def test_t147_outside_title_filter():
+    """T147: ngoài danh mục 26138 chỉ nhận tiêu đề đúng là bật lửa (tiêu đề thật ngày 30/12/2026)."""
+    import radar_service as rs
+
+    for title in (
+        "○ZIPPO/ジッポー】オイルライター 10点 まとめセット 鬼武者 1980年 古道具のgplus広島2610ｋ",
+        "●希少　スラムダンク オイルライター　３０点 セット　ケース付き　希少●美品《送料込み》",
+        "TT-6186 Maruman Windmill PRINCE他 ガスライター オイルライター 喫煙具 煙草 566g 10個 まとめて ジャンク扱い",
+        "589/11　GJ83587　ライター　セット　まとめて　LARK　ラーク　ノベルティ　喫煙グッズ　15点　総重量　約558g",
+        "DUO x SLY x VIRGINIA SLIMS コラボ ライター 大量セット まとめ売り インテリア",
+        "★ Big Bang ライター10点セット",
+    ):
+        assert rs.is_outside_lighter_title(title), title
+    for title in (
+        "CASIO TEPRA KINGJIM SR737 KL-5500 ラベルライター テプラプロ まとめ売り　10個",
+        "カシオ ラベルライター ネームランド用テープ大量まとめセット 18mm 白 青",
+        "A23510)LITEON eBAU108 ブラック USB接続 外付けDVD/CDライター 2021年製 中古動作品12点セット",
+        "M【12-30】駄菓子屋さん在庫品 昭和レトロ 吊り下げ玩具 まとめて 銀玉付コルト ライターゲーム 他",
+        "サ38【ジャンク 未検品】大量 まとめ 小倉優子 ぱちんこ アバンギャルド CD DVD ライター 非売品POP",
+        "アクセサリー大量まとめ売り 約25kg ネックレス 指輪 ブローチ等 時計 ライター　装飾品　遺品整理",
+        "[12104]13点まとめ 昭和レトロ 雑貨 JAF バッジ 貯金箱 ZIPPO 犬 招き猫 置物",
+        "電子タバコ IQOS アイコス喫煙具 まとめて92点 動作未確認",
+        "音楽★洋楽★CD★シンガーソングライター★7タイトルセット",
+        "キャンメイク まとめ売り 5点セット ハイライター 06",
+        "ナカバヤシ カードリーダー・ライター ブラック 10個セット",
+        "SONY FeliCa RC-S320 非接触ICカードリーダー／ライター 中古動作品5点セット",
+        "12V T5 LED パネル シガーライター 照明 5個 まとめて",
+        "ライターケース 10個 まとめ売り", "",
+    ):
+        assert not rs.is_outside_lighter_title(title), title
+
+
+def test_t148_sitewide_fetch_paging_cache_and_env(monkeypatch):
+    """T148: tìm toàn sàn đúng URL, lật tới hết hôm nay, giãn nhịp, dùng lại kết quả, tắt bằng env, Yahoo lỗi thì không lưu."""
+    import asyncio
+    import radar_service as rs
+
+    url = rs.build_yahoo_search_url("ZIPPO まとめ", rs.SITEWIDE_CATEGORY, 101, 100, "end", "a")
+    assert url.startswith("https://auctions.yahoo.co.jp/search/search?p=ZIPPO%20") and "b=101&n=100&s1=end&o1=a" in url
+    assert "26138" not in url
+    # URL trong danh mục giữ nguyên như cũ
+    assert "/26138?exflg=1&n=100" in rs.build_yahoo_search_url("ZIPPO", "26138", 1, 100, "end", "a")
+
+    monkeypatch.delenv("LAMQUET_DEEP_SWEEP_MINS", raising=False)
+    monkeypatch.delenv("LAMQUET_SITEWIDE", raising=False)
+    monkeypatch.setattr(rs, "yahoo_paused", lambda: False)
+    monkeypatch.setattr(rs, "is_ending_today", lambda v, *a, **k: (False, "Ngày mai", -1) if v == "tomorrow" else (True, "còn 1h", 60))
+    calls, sleeps = [], []
+
+    async def fake_sleep(s, *a, **k):
+        sleeps.append(s)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    async def fake_search(query="", limit=100, category_id="", offset=1, **kw):
+        calls.append((query, category_id, offset))
+        if query == "q1":
+            n = 100 if offset < 201 else 3
+            return [{"auction_id": f"a{offset}_{i}", "title": "ライター 10点セット" if i == 0 else "ハイライター 5点セット", "end_time": "today"} for i in range(n)]
+        return [{"auction_id": "a1_0", "title": "ライター 10点セット", "end_time": "tomorrow"}] * 100
+
+    monkeypatch.setattr(rs, "fetch_yahoo_search_full_blocks", fake_search)
+    monkeypatch.setattr(rs, "_SITEWIDE_CACHE", None)
+    got = asyncio.run(rs.fetch_sitewide_lighter_items(["q1", "q2"]))
+    assert [g["auction_id"] for g in got] == ["a1_0", "a101_0", "a201_0"] and all(g["_outside"] for g in got)
+    assert calls == [("q1", "all", 1), ("q1", "all", 101), ("q1", "all", 201), ("q2", "all", 1)]
+    assert sleeps == [rs.DEEP_SWEEP_PACE_SECS] * 4
+    assert len(asyncio.run(rs.fetch_sitewide_lighter_items(["q1", "q2"]))) == 3 and len(calls) == 4  # dùng lại
+
+    async def dead(*a, **k):
+        return []
+
+    monkeypatch.setattr(rs, "_SITEWIDE_CACHE", None)
+    monkeypatch.setattr(rs, "fetch_yahoo_search_full_blocks", dead)
+    assert asyncio.run(rs.fetch_sitewide_lighter_items(["q1", "q2"])) == [] and rs._SITEWIDE_CACHE is None
+
+    monkeypatch.setattr(rs, "fetch_yahoo_search_full_blocks", fake_search)
+    calls.clear()
+    monkeypatch.setenv("LAMQUET_SITEWIDE", "0")
+    assert asyncio.run(rs.fetch_sitewide_lighter_items(["q1"])) == [] and calls == []
+    monkeypatch.delenv("LAMQUET_SITEWIDE", raising=False)
+    monkeypatch.setattr(rs, "yahoo_paused", lambda: True)
+    assert asyncio.run(rs.fetch_sitewide_lighter_items(["q1"])) == [] and calls == []
+
+
+def test_t149_scan_merges_outside_lots(monkeypatch):
+    """T149: lô ngoài danh mục vào kết quả khi deep=True; phụ kiện ngoài danh mục thì không; lỗi tìm toàn sàn không làm hỏng lượt quét."""
+    import radar_service as rs
+
+    monkeypatch.delenv("LAMQUET_ZERO_BID_MIN_ITEMS", raising=False)
+    monkeypatch.setenv("LAMQUET_DEEP_SWEEP_MINS", "30")
+    lot = {**_fake_item("out_lot", "★ Big Bang ライター10点セット", 0, 4400), "_outside": True}
+    few = {**_fake_item("out_few", "ライター 3点セット", 0, 500), "_outside": True}
+    acc = {**_fake_item("out_acc", "ZIPPO スリム用 空箱 10個セット 紙箱", 0, 1500), "_outside": True}
+
+    async def fake_site(*a, **k):
+        return [dict(lot), dict(few), dict(acc)]
+
+    monkeypatch.setattr(rs, "fetch_sitewide_lighter_items", fake_site)
+    got = _scan_modes(monkeypatch, [], deep=True)
+    assert [l["auction_id"] for l in got] == ["out_lot"]
+    assert got[0]["zero_bid_bulk"] is True and not any(k.startswith("_") for k in got[0])
+    assert _scan_modes(monkeypatch, [], deep=False) == []
+
+    async def boom(*a, **k):
+        raise RuntimeError("mạng")
+
+    monkeypatch.setattr(rs, "fetch_sitewide_lighter_items", boom)
+    keep = [_fake_item("in_lot", "ZIPPO まとめ 12点 ライター", 0, 4000)]
+    assert [l["auction_id"] for l in _scan_modes(monkeypatch, keep, deep=True)] == ["in_lot"]
+
+
+def test_t150_many_brands_and_tsu_counter():
+    """T150: lô nhiều hãng không ghi số (kèm hộp thuốc) là lô; đếm 'Nつ'; cây lẻ / bộ quà vẫn bị loại."""
+    import radar_service as rs
+    from parser import count_listed_brands, extract_actual_lighter_count
+
+    def is_lot(t):
+        return rs._verify_from_search_item({"auction_id": "x", "title": t, "bids": 5, "price_jpy": 3000})[0]["is_verified_lot"]
+
+    t = "【ト足】ライター シガレットケース まとめ Zippo イヴサンローラン フェンディ ペコちゃん トヨペット・コロナ 灰皿 煙具 CCZ00CEE06"
+    assert count_listed_brands(t) == 3 and rs.is_lot_title(t) and is_lot(t)
+    # Vỏ bật lửa nhiều hãng vẫn là phụ kiện, không phải lô bật lửa
+    assert not is_lot("ライターケース まとめ Zippo ダンヒル デュポン")
+    assert not is_lot("ZIPPO ジッポー オイルライター 1000個限定 ギフトセット")
+
+    # Chưa ai bid, không ghi số: liệt kê từ 5 hãng khác nhau mới tính là đủ món
+    assert rs.zero_bid_bulk_quantity_ok("ライター まとめ ZIPPO ダンヒル デュポン カルティエ ロンソン")
+    assert not rs.zero_bid_bulk_quantity_ok("ライター まとめ ZIPPO ダンヒル デュポン カルティエ")
+
+    assert extract_actual_lighter_count("CV0929 まとめ 8つ Zippo ジッポー アトム 他 オイルライター")[0] == 8
+    for bad in ("火おこしに必要な7つの機能をまとめたライター", "まとめ ライター ジッポー3つ含む", "ZIPPO 四つ葉 3つ星 ライター"):
+        assert extract_actual_lighter_count(bad)[0] is None, bad
+
+
+def test_t151_threshold_five_and_consumable_packs(monkeypatch):
+    """T151: ngưỡng 5 món; gói đồ thay thế 5-9 cái và băng tư liệu không lọt; trần quét sâu đủ cho cả ngày."""
+    import radar_service as rs
+
+    monkeypatch.delenv("LAMQUET_ZERO_BID_MIN_ITEMS", raising=False)
+    ok = rs.zero_bid_bulk_quantity_ok
+    assert ok("Zippo ジッポー 5点 まとめ スリムジッポー") and ok("リラックマ 電子ライター 6本セット まとめ売り新品未使用")
+    assert not ok("Zippo ジッポー 4点 まとめ スリムジッポー")
+    for title in (
+        "ZIPPO 交換用綿 コットン＆フェルト 5個セット", "ZIPPO ヒンジ 5本セット", "デュポン ライター ヤスリ 5個",
+        "ピン抜き工具 ピン8本 ZIPPO", "タイメリー CR 5本 ライター",
+        "F●zippo ジッポー　揮発防止パット５個＋ウイック５本●T3", "F★５個☆デュポン ライン１Ｓ・ライン２・ギャッツビー注入口ガスケット★6",
+        "F★最高品質FKMフッ素！ダンヒル　ローラー用　メンテナンスSET ５個用★5",
+        "ZIPPO　コレクション　資料ビデオテープVHS　7本まとめて　ジッポライター資料",
+    ):
+        assert not ok(title), title
+    assert ok("ZIPPO メンテナンス済み 8個 まとめ")
+    assert rs.DEEP_SWEEP_MAX_PAGES >= 130

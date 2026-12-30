@@ -1276,12 +1276,21 @@ _MULTI_BRAND_GROUPS = [
 _MULTI_BRAND_HINT_RE = re.compile(r"(?:セット|他|など|ミックス|詰め?合わ?せ|アソート)")
 
 
+# Hộp đựng thuốc lá là món riêng, không phải vỏ bật lửa: 'ライター シガレットケース まとめ' không làm tiêu đề thành lô phụ kiện
+_CIGARETTE_CASE_RE = re.compile(r"(?:シガレット|シュガレット|煙草|たばこ|タバコ)\s*ケース")
+
+
+def count_listed_brands(text: str) -> int:
+    """Số hãng bật lửa khác nhau được nhắc trong tiêu đề."""
+    return sum(1 for g in _MULTI_BRAND_GROUPS if g.search(text or ""))
+
+
 def _lists_many_brands(text: str) -> bool:
     """Tiêu đề liệt kê nhiều hãng bật lửa (ví dụ 'ZIPPO ジバンシィ プリンス ... ライター セット')?
 
     Từ 3 hãng trở lên, hoặc 2 hãng kèm chữ gom (セット / 他 / など / ミックス).
     """
-    n = sum(1 for g in _MULTI_BRAND_GROUPS if g.search(text or ""))
+    n = count_listed_brands(text)
     if n >= 3:
         return True
     return n >= 2 and bool(_MULTI_BRAND_HINT_RE.search(text or ""))
@@ -1296,7 +1305,7 @@ def _has_lot_keyword(text: str) -> bool:
     t = _NOT_LOT_PHRASE_RE.sub(" ", text or "")
     if any(k in t for k in _LOT_POSITIVE_KEYWORDS):
         return True
-    if _lists_many_brands(t) and not _ACCESSORY_SUBJECT_RE.search(t):
+    if _lists_many_brands(t) and not _ACCESSORY_SUBJECT_RE.search(_CIGARETTE_CASE_RE.sub(" ", t)):
         return True
     return bool(_EXTRA_LOT_KEYWORD_RE.search(t)) and not _ACCESSORY_SUBJECT_RE.search(t)
 
@@ -1391,6 +1400,13 @@ def extract_actual_lighter_count(title: str, description: str = "") -> tuple[int
     if detected_counts:
         max_count = max(detected_counts)
         return max_count, True, f"Xác nhận số lượng {max_count} cây bật lửa"
+
+    # 3.5. Đếm bằng 'つ' ('ライター まとめ 8つ'): chỉ khi có chữ gom, bỏ 'N つの機能', '3つ星', '2つ折り', '3つ含む'...
+    if "まとめ" in t_clean:
+        tsu = [int(x) for x in re.findall(r"(?<![\d.])(\d{1,2})\s*つ(?![のぞ星折葉穴含入])", t_clean)]
+        tsu = [n for n in tsu if n >= 2]
+        if tsu:
+            return max(tsu), True, f"Xác nhận số lượng {max(tsu)} cây bật lửa"
 
     # 4. Nếu không có số lượng cụ thể, kiểm tra dấu hiệu bán sỉ gom nhiều cây rõ ràng
     has_lot_keyword = _has_lot_keyword(full_text) or "複数" in _NOT_LOT_PHRASE_RE.sub(" ", full_text)

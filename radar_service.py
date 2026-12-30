@@ -15,7 +15,7 @@ import httpx
 
 from config import load_config
 from db import get_db_connection
-from parser import extract_actual_lighter_count, fetch_yahoo_auction_info, verify_yahoo_lighter_lot
+from parser import count_listed_brands, extract_actual_lighter_count, fetch_yahoo_auction_info, verify_yahoo_lighter_lot
 from repository import save_lot_audit_log
 
 logger = logging.getLogger(__name__)
@@ -172,13 +172,16 @@ def is_lot_title(title: str) -> bool:
 # ---------------------------------------------------------------------------
 # Lô NHIỀU MÓN chưa ai bid: vẫn báo về Telegram (người dùng chủ yếu bid lô)
 # ---------------------------------------------------------------------------
-DEFAULT_ZERO_BID_MIN_ITEMS = 10  # lô chưa ai bid phải có từ ngần này món trở lên mới báo (0 = tắt)
+DEFAULT_ZERO_BID_MIN_ITEMS = 5  # lô chưa ai bid phải có từ ngần này món trở lên mới báo (0 = tắt)
 
 # Hàng tiêu dùng / bật lửa dùng một lần bán sỉ: không phải lô bật lửa sưu tầm
 _ZERO_BID_NOISE_RE = re.compile(
     r"(使い捨て|使い切り|使いきり|ディスポ|点火棒|チャッカマン|ライテック|(?<![A-Za-z])BIC(?![a-z])|ビック|"
     r"大缶|小缶|\d+\s*ml|ミリリットル|ガスフューエル|フューエル|ボンベ|ガス缶|フリント|発火石|着火石|替え?芯|インサイドユニット|"
-    r"ウィック|ガス注入|オイル缶|純正オイル|ジッポーオイル|ライター専用|ライター用)",
+    r"ウィック|ガス注入|オイル缶|純正オイル|ジッポーオイル|ライター専用|ライター用|"
+    # Đồ thay thế bán theo gói 5-9 cái và bật lửa nhựa CR (hạ ngưỡng xuống 5 món thì các gói này lọt vào)
+    r"交換用|コットン|フェルト|ヒンジ|ヤスリ|やすり|ピン抜き|タイメリー|"
+    r"ウイック|揮発防止|メンテナンス(?:SET|セット|キット)|ガスケット|ビデオテープ|VHS)",
     re.IGNORECASE,
 )
 # Người bán ghi "nhiều" mà không ghi số món
@@ -186,7 +189,7 @@ _ZERO_BID_MANY_RE = re.compile(r"(?:大量(?!出品)|多数(?!出品)|山盛|数
 
 
 def zero_bid_min_items() -> int:
-    """Số món tối thiểu của lô chưa ai bid (env LAMQUET_ZERO_BID_MIN_ITEMS, mặc định 10, 0 = tắt)."""
+    """Số món tối thiểu của lô chưa ai bid (env LAMQUET_ZERO_BID_MIN_ITEMS, mặc định 5, 0 = tắt)."""
     raw = os.getenv("LAMQUET_ZERO_BID_MIN_ITEMS", "").strip()
     if not raw:
         return DEFAULT_ZERO_BID_MIN_ITEMS
@@ -214,7 +217,8 @@ def zero_bid_bulk_quantity_ok(title: str, count: int | None = None) -> bool:
 
     - Loại bật lửa dùng một lần, dầu / gas / đá lửa và các hàng tiêu dùng.
     - Có số món (từ tiêu đề): phải >= zero_bid_min_items().
-    - Không có số món: tiêu đề phải ghi rõ nhiều (大量, 多数, từ 2 kg, từ 5 山...).
+    - Không có số món: tiêu đề phải ghi rõ nhiều (大量, 多数, từ 2 kg, từ 5 山...), hoặc liệt kê số hãng
+      bật lửa khác nhau đạt ngưỡng (mỗi hãng ít nhất 1 cây).
     """
     min_items = zero_bid_min_items()
     if min_items <= 0:
@@ -226,7 +230,7 @@ def zero_bid_bulk_quantity_ok(title: str, count: int | None = None) -> bool:
         count, _, _ = extract_actual_lighter_count(text, "")
     if count is not None:
         return count >= min_items
-    return _title_says_many(text)
+    return _title_says_many(text) or count_listed_brands(text) >= min_items
 
 
 DEFAULT_ZERO_BID_MAX_VND = 4_000_000
@@ -486,12 +490,19 @@ def _yahoo_note_status(status: int, counts: bool) -> None:
             logger.warning(f"Yahoo trả 5xx liên tiếp {YAHOO_FAIL_STREAK_LIMIT} lần (nghi bị giới hạn IP), tạm nghỉ {int(YAHOO_PAUSE_SECS)} giây")
 
 
+# Giá trị category_id đặc biệt: tìm từ khoá trên toàn sàn Yahoo, không khoá danh mục bật lửa
+SITEWIDE_CATEGORY = "all"
+
+
 def build_yahoo_search_url(query: str, category_id: str, offset: int, limit: int, sort_key: str, sort_order: str) -> str:
     """Dựng thẳng URL chuẩn của Yahoo (không qua chuyển hướng 301/308) để mỗi trang chỉ tốn 1 request.
 
     Từ khoá: /search/search/<từ khoá>/<danh mục>?exflg=1[&b=..]&n=..&s1=..&o1=..  (b bỏ khi = 1, đúng như Yahoo tự chuyển)
     Danh mục: /category/list/<danh mục>?b=..&n=..&s1=..&o1=..  (không có dấu / cuối)
+    Toàn sàn (category_id = SITEWIDE_CATEGORY): /search/search?p=<từ khoá>&...  (không khoá danh mục)
     """
+    if query and category_id == SITEWIDE_CATEGORY:
+        return f"https://auctions.yahoo.co.jp/search/search?p={urllib.parse.quote(query, safe='')}&exflg=1&b={offset}&n={limit}&s1={sort_key}&o1={sort_order}"
     if query:
         path = f"https://auctions.yahoo.co.jp/search/search/{urllib.parse.quote(query, safe='')}/{category_id}"
         b_part = f"&b={offset}" if offset > 1 else ""
@@ -516,7 +527,7 @@ async def fetch_yahoo_search_full_blocks(
     target_cat = str(category_id).strip() if category_id else LIGHTER_ROOT_CAT
     b_offset = max(1, int(offset or 1))
 
-    # Luôn khoá trong danh mục target_cat (26138) và dựng thẳng URL chuẩn của Yahoo, khỏi qua chuyển hướng
+    # Khoá trong danh mục target_cat (mặc định 26138; chỉ SITEWIDE_CATEGORY mới tìm toàn sàn) và dựng thẳng URL chuẩn của Yahoo, khỏi qua chuyển hướng
     url = build_yahoo_search_url(query, target_cat, b_offset, limit, sort_key, sort_order)
     if yahoo_paused():
         return []  # Yahoo đang chặn IP: nghỉ, khỏi bắn thêm request
@@ -752,7 +763,7 @@ async def fetch_category_bid_sweep(
 # Đo 29/12/2026: ~9.000 phiên / ~90 trang, chạy giãn nhịp mỗi 30 phút (kết quả dùng lại giữa các lượt 10 phút).
 # ---------------------------------------------------------------------------
 DEFAULT_DEEP_SWEEP_MINS = 30
-DEEP_SWEEP_MAX_PAGES = 100
+DEEP_SWEEP_MAX_PAGES = 160  # đo 30/12/2026: đầu ngày JST có ~10.300 phiên (~103 trang), trần 100 bị hụt cuối ngày
 DEEP_SWEEP_PACE_SECS = 0.6
 _DEEP_SWEEP_CACHE: tuple[float, list[dict[str, Any]]] | None = None
 _DEEP_SWEEP_LAST_COMPLETE = False
@@ -973,6 +984,102 @@ BRAND_RADAR_CONFIGS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Lô bật lửa người bán đăng NGOÀI danh mục 26138 (đồ tạp hoá, hàng quảng cáo, thần tượng...).
+# Đo 30/12/2026: ~120 phiên ngoài danh mục khớp từ khoá mỗi ngày, chỉ ~10 phiên là lô bật lửa thật, nên lọc tiêu đề chặt hơn.
+# ---------------------------------------------------------------------------
+SITEWIDE_QUERIES = [
+    "ライター まとめ",
+    "ライター 大量",
+    "ライター 点セット",
+    "ライター 個セット",
+    "ZIPPO まとめ",
+    "ZIPPO 点セット",
+    "ジッポー まとめ",
+    "ダンヒル ライター セット",
+    "デュポン ライター まとめ",
+    "カルティエ ライター まとめ",
+]
+SITEWIDE_MAX_PAGES = 5  # mỗi từ khoá; bình thường 1-2 trang là hết phiên của hôm nay
+_SITEWIDE_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+
+# Chữ bật lửa thật: bỏ ハイライター (mỹ phẩm), タイプライター, シンガーソングライター, ラベルライター, カードリーダー/ライター, シガーライター (ô tô)...
+_OUTSIDE_LIGHTER_RE = re.compile(
+    r"((?<!ハイ)(?<!タイプ)(?<!ソング)(?<!ラベル)(?<!チェック)(?<!シガー)(?<!コピー)(?<!ゴースト)(?<!プロテクト)(?<!ファイ)"
+    r"(?<!リーダ)(?<!リーダー)(?<!リーダー[/・ ])(?<!リーダー [/・])(?<!CD)(?<!DVD)(?<!BD)(?<!ROM)"
+    r"ライター(?!\s*(?:ゲーム|用|ケース|カバー|ポーチ|付き|台|型))|zippo|ジッポ)",
+    re.IGNORECASE,
+)
+# Hàng khác đi kèm: ngoài danh mục bật lửa thì cả lô thường là đồ lặt vặt, không phải lô bật lửa
+_OUTSIDE_MIXED_RE = re.compile(
+    r"(玩具|おもちゃ|駄菓子|ぱちんこ|パチンコ|パチスロ|(?<![A-Za-z])CD(?![A-Za-z])|DVD|USB|テプラ|TEPRA|テープ|プリンター|"
+    r"マグカップ|タオル|バッジ|バッヂ|人形|置物|貯金箱|水筒|エアガン|トイガン|キャンドル|ろうそく|ローソク|線香|お香|マッチ箱|"
+    r"アクセサリー|ジュエリー|雑貨|家電|切手|古銭|コイン|食器|(?:煙草|たばこ|タバコ|シガレット|シュガレット)\s*(?:ケース|入れ|置き)|煙管|キセル)",
+    re.IGNORECASE,
+)
+
+
+def sitewide_enabled() -> bool:
+    """Có tìm thêm ngoài danh mục bật lửa không (env LAMQUET_SITEWIDE, mặc định bật; 0 / off / false = tắt)."""
+    return os.getenv("LAMQUET_SITEWIDE", "").strip().lower() not in ("0", "off", "false", "no")
+
+
+def is_outside_lighter_title(title: str) -> bool:
+    """Tiêu đề của phiên NGOÀI danh mục 26138 có đúng là bật lửa không (chặt hơn bộ lọc trong danh mục)."""
+    text = unicodedata.normalize("NFKC", title or "")
+    if not _OUTSIDE_LIGHTER_RE.search(text):
+        return False
+    return not (_HARD_NON_LIGHTER_RE.search(text) or _NON_LIGHTER_EXCLUDE_RE.search(text) or _OUTSIDE_MIXED_RE.search(text))
+
+
+async def fetch_sitewide_lighter_items(queries: list[str] | None = None) -> list[dict[str, Any]]:
+    """Tìm toàn sàn theo SITEWIDE_QUERIES (kết thúc sớm trước, tới hết hôm nay), chỉ giữ tiêu đề đúng là bật lửa.
+
+    Tuần tự, giãn nhịp như quét sâu. Kết quả dùng lại trong deep_sweep_mins() phút; quá nửa từ khoá không có dữ liệu
+    (Yahoo lỗi / chặn) thì không lưu, lượt sau tìm lại. Mỗi phiên trả về có cờ `_outside`.
+    """
+    import asyncio
+
+    global _SITEWIDE_CACHE
+    mins = deep_sweep_mins()
+    if mins <= 0 or not sitewide_enabled():
+        return []
+    cached = _SITEWIDE_CACHE
+    if cached and time.monotonic() - cached[0] < mins * 60 - 60:
+        return [dict(x) for x in cached[1]]
+
+    qs = SITEWIDE_QUERIES if queries is None else queries
+    found: dict[str, dict[str, Any]] = {}
+    answered = 0
+    total = 0
+    for q in qs:
+        for page_idx in range(SITEWIDE_MAX_PAGES):
+            if yahoo_paused():
+                break
+            res = await fetch_yahoo_search_full_blocks(
+                query=q, limit=100, category_id=SITEWIDE_CATEGORY,
+                offset=1 + page_idx * 100, sort_key="end", sort_order="a",
+            )
+            await asyncio.sleep(DEEP_SWEEP_PACE_SECS)
+            if not res:
+                break
+            if page_idx == 0:
+                answered += 1
+            total += len(res)
+            for it in res:
+                aid = it.get("auction_id")
+                if aid and aid not in found and is_outside_lighter_title(it.get("title", "")):
+                    found[aid] = {**it, "_outside": True}
+            _, remain_txt, _ = is_ending_today(res[-1].get("end_time", ""))
+            if str(remain_txt).startswith("Ngày mai") or len(res) < 100:
+                break
+    items = list(found.values())
+    logger.info(f"Tìm toàn sàn: {answered}/{len(qs)} từ khoá có dữ liệu, {total} phiên, {len(items)} tiêu đề bật lửa")
+    if answered * 2 > len(qs):
+        _SITEWIDE_CACHE = (time.monotonic(), [dict(x) for x in items])
+    return items
+
+
 def _verify_from_search_item(it: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Xác minh lô bằng dữ liệu của trang tìm kiếm (không tải trang chi tiết). Trả (kết quả xác minh, info đã dựng)."""
     aid = it.get("auction_id", "")
@@ -1008,6 +1115,7 @@ async def scan_today_lighter_lots(queries: list[str] | None = None, mode: str = 
     Bổ sung 29/12/2026:
     - Lô PHỤ KIỆN quẹt (hộp, ruột, đá lửa, bấc, vỏ...) từ 5 món: đường riêng, gắn cờ accessory_lot (chỉ chế độ 'lot').
     - deep=True (vòng radar nền): quét thêm toàn bộ phiên danh mục 26138 kết thúc hôm nay (lật trang theo giờ kết thúc).
+      Kèm tìm toàn sàn cho lô bật lửa đăng ngoài danh mục 26138 (fetch_sitewide_lighter_items, lọc tiêu đề chặt hơn).
     - Mã phiên trong blocked_auction_ids() không bao giờ được trả về.
     """
     raw_mode = (mode or "lot").lower().strip()
@@ -1058,6 +1166,11 @@ async def scan_today_lighter_lots(queries: list[str] | None = None, mode: str = 
             results.append(await get_deep_sweep_items())
         except Exception as deep_err:
             logger.warning(f"Lỗi quét sâu danh mục: {deep_err}")
+        # Để cuối cùng: phiên nào có trong danh mục 26138 thì đã xét theo bộ lọc danh mục trước
+        try:
+            results.append(await fetch_sitewide_lighter_items())
+        except Exception as site_err:
+            logger.warning(f"Lỗi tìm ngoài danh mục: {site_err}")
 
     blocked = blocked_auction_ids()
     for res in results:
@@ -1088,7 +1201,9 @@ async def scan_today_lighter_lots(queries: list[str] | None = None, mode: str = 
                 normal_ok = not (match_re and not match_re.search(title))
 
             # Đường 2: lô phụ kiện quẹt (chỉ chế độ lô tổng)
-            acc = accessory_lot_match(title) if mode_clean == "lot" else None
+            # Phiên ngoài danh mục bật lửa không lấy phụ kiện (quá nhiều hàng lạ: tem nhãn, vỏ điện thoại...)
+            outside = bool(it.pop("_outside", False))
+            acc = accessory_lot_match(title) if mode_clean == "lot" and not outside else None
             if acc and _ACC_PURE_RE.search(title) and not _ACC_LOTWORD_RE.search(title):
                 normal_ok = False  # phụ kiện thuần (O-ring, vỏ hộp rỗng, linh kiện...): đi đường phụ kiện, không giả làm lô bật lửa
             elif acc and not normal_ok and _verify_from_search_item(it)[0].get("is_verified_lot"):
